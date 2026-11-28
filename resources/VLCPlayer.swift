@@ -18,7 +18,23 @@ public class VLCPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "switchTo", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "subtitlePref", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setSubs", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setSegments", returnType: CAPPluginReturnPromise),
     ]
+
+    // Precieze tijden van recap, intro en aftiteling voor de aflevering die nu start (TheIntroDB + IntroDB)
+    @objc func setSegments(_ call: CAPPluginCall) {
+        let run = call.getInt("run") ?? 0
+        func range(_ k: String) -> (Double, Double)? {
+            guard let a = call.getArray(k) as? [Any], a.count == 2, let s = (a[0] as? NSNumber)?.doubleValue, let e = (a[1] as? NSNumber)?.doubleValue else { return nil }
+            return (s, e)
+        }
+        let segs = Segments(recap: range("recap"), intro: range("intro"), credits: (call.getValue("credits") as? NSNumber)?.doubleValue, post: call.getBool("post") ?? false)
+        DispatchQueue.main.async {
+            VLCPlayerViewController.lastSegs = (run, segs)
+            if let vc = VLCPlayerViewController.current, vc.playRun == run { vc.setSegments(segs) }
+            call.resolve()
+        }
+    }
 
     // Ondertitels van internet voor de film die nu start (komt vlak na het starten binnen)
     @objc func setSubs(_ call: CAPPluginCall) {
@@ -97,6 +113,7 @@ public class VLCPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
             vc.onReload = { [weak self] seconds in self?.notifyListeners("reload", data: ["currentTime": seconds]) }
             vc.playRun = run
             if let l = VLCPlayerViewController.lastSubs, l.run == run, run > 0 { vc.setExternal(l.subs) }
+            if let l = VLCPlayerViewController.lastSegs, l.run == run, run > 0 { vc.setSegments(l.segs) }
             VLCPlayerViewController.current = vc
             vc.modalPresentationStyle = .fullScreen
             self.bridge?.viewController?.present(vc, animated: true)
@@ -114,7 +131,22 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     var castFirst = false // "Op tv" gekozen: meteen de Chromecast-keuze tonen
     private let introButton = UIButton(type: .system)
     private let nextButton = UIButton(type: .system)
-    private var introSkipped = false
+    // Stukken om over te slaan (recap/intro), elk 10 s (speeltijd) een knop; aftiteling = 10 s aftellen
+    private struct SkipWin { let s: Double; let e: Double; let label: String; var at: Double? = nil; var done = false }
+    private var skipWins: [SkipWin] = []
+    private var shownWin: Int?
+    private var credits: Double?
+    private var autoNexted = false
+    func setSegments(_ g: Segments) {
+        var w: [SkipWin] = []
+        if let r = g.recap, let i = g.intro, i.0 >= r.0, i.0 - r.1 <= 8 { w.append(SkipWin(s: r.0, e: i.1, label: "Intro overslaan")) }
+        else {
+            if let r = g.recap { w.append(SkipWin(s: r.0, e: r.1, label: "Recap overslaan")) }
+            if let i = g.intro { w.append(SkipWin(s: i.0, e: i.1, label: "Intro overslaan")) }
+        }
+        skipWins = w
+        credits = g.post ? nil : g.credits
+    }
     private var nextCancelled = false
     var onAirPlay: ((Double) -> Void)?
     var onPip: ((Double) -> Void)?
@@ -122,6 +154,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     var onReload: ((Double) -> Void)? // opnieuw openen op deze plek (bijv. na andere ondertitelgrootte)
     static weak var current: VLCPlayerViewController?
     static var lastSubs: (run: Int, subs: [String: URL])?
+    static var lastSegs: (run: Int, segs: Segments)?
     var playRun = 0
 
     // ---- Ondertitels van internet: alleen als de film zelf geen ondertitel in die taal heeft ----
@@ -869,15 +902,34 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
             then()
         }
     }
-    @objc private func skipIntro() { introSkipped = true; introButton.isHidden = true; seek(to: seconds + 80) }
+    @objc private func skipIntro() {
+        guard let i = shownWin, i < skipWins.count else { return }
+        skipWins[i].done = true; shownWin = nil; introButton.isHidden = true
+        seek(to: skipWins[i].e + 0.3)
+    }
     // Meteen door naar de volgende aflevering (de app start die na "afgelopen")
     @objc private func playNext() { nextButton.isHidden = true; finish(ended: true) }
 
     private func updateSeriesButtons() {
         let len = length, t = seconds
-        introButton.isHidden = !(series && !introSkipped && t > 5 && t < 150)
+        // Terug gespoeld tot vóór een stuk: dan mag de knop daar opnieuw komen
+        for i in skipWins.indices where t < skipWins[i].s - 1 { skipWins[i].at = nil; skipWins[i].done = false }
+        shownWin = nil
+        if series, let i = skipWins.firstIndex(where: { !$0.done && t >= $0.s - 0.5 && t < $0.e - 1 && (len <= 0 || $0.e < len) }) {
+            if skipWins[i].at == nil { skipWins[i].at = t }
+            if let at = skipWins[i].at, t - at <= 10, t >= at - 1 { shownWin = i }
+        }
+        if let i = shownWin { introButton.setTitle(skipWins[i].label, for: .normal); introButton.isHidden = false } else { introButton.isHidden = true }
         let left = len - t
-        if !nextTitle.isEmpty && !nextCancelled && len > 60 && left <= 15 && left >= 0 {
+        // Aftiteling bekend (en geen extra scène erna): bij de aftiteling 10 s aftellen, dan de volgende aflevering
+        if let cr = credits, !nextTitle.isEmpty, !nextCancelled, len > 0, len - cr >= 5, len - cr <= 420 {
+            if t >= cr {
+                let wait = cr + 10 - t
+                if wait <= 0 { if !autoNexted { autoNexted = true; playNext() }; return }
+                nextButton.setTitle("Volgende aflevering · \(nextTitle) (\(Int(wait.rounded(.up))))", for: .normal)
+                nextButton.isHidden = false
+            } else { nextButton.isHidden = true }
+        } else if !nextTitle.isEmpty && !nextCancelled && len > 60 && left <= 15 && left >= 0 {
             nextButton.setTitle("Volgende aflevering · \(nextTitle) (\(Int(left.rounded(.up))))", for: .normal)
             nextButton.isHidden = false
         } else { nextButton.isHidden = true }
@@ -1201,3 +1253,6 @@ final class ScrubThumbs: NSObject, VLCMediaThumbnailerDelegate {
     }
     func stop() { generator?.cancelAllCGImageGeneration(); vlcThumb = nil; want = nil; onImage = nil }
 }
+
+// Tijden (in seconden) van recap, intro en begin aftiteling; post = er komt nog een scène na de aftiteling
+struct Segments { let recap: (Double, Double)?; let intro: (Double, Double)?; let credits: Double?; let post: Bool }

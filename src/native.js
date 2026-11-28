@@ -11,6 +11,11 @@ const VLC = Capacitor.Plugins?.VLCPlayer || reg?.('VLCPlayer');
 if (!AV && !VLC) return;
 
 // Adres bij de aanbieder; het account kiest de app zelf (primair, of het andere als daar al iemand kijkt)
+// Geen adres: alles bezet, of de noodrem staat aan (de aanbieder weigerde net een paar keer: even niets proberen)
+function busyMsg() {
+  const u = window.TVBackend.paused?.();
+  return u ? `Even pauze tot ${new Date(u).toLocaleTimeString('nl-NL', { hour: '2-digit', minute: '2-digit' })}, zodat de aanbieder je niet blokkeert.` : 'Alle schermen zijn bezet. Stop eerst op een ander apparaat.';
+}
 const src = (kind, id, ext) => window.TVBackend.pick(`${kind}/${id}.${ext}`, kind !== 'live');
 const APPLE_EXT = /^(mp4|m4v|mov|m3u8)$/i;
 
@@ -123,7 +128,7 @@ playLive = function (item, ctx) {
     if (i > 0) toast('Andere bron geprobeerd');
     const url = await src('live', sources[i], 'ts');
     if (run !== playRun) return;
-    if (!url) { fail('Alle schermen zijn bezet. Stop eerst op een ander apparaat.'); return; }
+    if (!url) { fail(busyMsg()); return; }
     startLive(i, url, false);
   };
   const startLive = (i, url, otherAcc) => {
@@ -142,7 +147,7 @@ playLive = function (item, ctx) {
         const old = url;
         window.TVBackend.release(old, 'now');
         const next = await src('live', item.id, 'ts');
-        if (!next) { toast('Alle schermen zijn bezet'); return; }
+        if (!next) { toast(busyMsg()); return; }
         url = next;
         VLC.switchTo({ url: next, title: tidyName(item.n) }).catch(() => {});
       },
@@ -198,6 +203,10 @@ playVod = function (o) {
       const by = {}; for (const s of l || []) if (!by[s.lang]) by[s.lang] = s.url;
       if (Object.keys(by).length) VLC.setSubs({ run, ...by }).catch(() => {});
     }).catch(() => {});
+    // Precieze recap/intro/aftiteling voor "Intro overslaan" en het aftellen naar de volgende aflevering
+    if (o.kind === 'series') fetch('/api/segments?' + q).then(r => r.json()).then(g => {
+      if (g && (g.recap || g.intro || g.credits)) VLC.setSegments({ run, recap: g.recap || null, intro: g.intro || null, credits: g.credits || null, post: !!g.post }).catch(() => {});
+    }).catch(() => {});
   }
   const tryIdx = async i => {
     if (run !== playRun) return;
@@ -224,7 +233,7 @@ playVod = function (o) {
       fail('Deze film/aflevering werkt nu niet. Probeer het later opnieuw.'); return;
     }
     let url = s.url || await src(o.kind, s.id, s.e);
-    if (!url) { fail('Alle schermen zijn bezet. Stop eerst op een ander apparaat.'); return; }
+    if (!url) { fail(busyMsg()); return; }
     const picked = url, path = `${o.kind}/${s.id}.${s.e}`;
     if (!s.url && !s.forced && !(await alive(url))) {
       // Werkt niet: was dit account vol? Dan dezelfde versie via het andere account

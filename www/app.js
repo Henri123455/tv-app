@@ -1783,6 +1783,12 @@ function fallback() {
   destroyEngines();
   showMsg('Afspelen lukt niet', P.live ? 'Deze zender reageert nu niet. Probeer een andere zender.' : 'Deze film/aflevering kan niet worden geladen.',
     P.live ? `<div class="hero-actions center"><button class="btn primary" onclick="zap(1)">Volgende zender</button></div>` : '');
+  // Noodrem aan? Dan dat zeggen (de app laat de aanbieder even met rust, zodat je niet geblokkeerd wordt)
+  fetch('/api/health').then(r => r.json()).then(h => {
+    if (h?.state !== 'pause' || playerEl.hidden) return;
+    const hm = new Date(h.until).toLocaleTimeString('nl-NL', { hour: '2-digit', minute: '2-digit' });
+    showMsg('Even pauze', `De aanbieder weigerde net een paar keer. Om een blokkade te voorkomen probeert de app het pas weer om ${hm}.`, '');
+  }).catch(() => {});
 }
 // Welke videocodec een zender heeft (onthouden per apparaat): H.264 kan de iPhone zelf direct
 // afspelen, dus dan slaan we het omzetten via de pc over (sneller starten, minder werk voor de pc).
@@ -1882,6 +1888,7 @@ function playVod(o) {
   openPlayer();
   countView(o.favKey, o.item);
   loadExtSubs(o);
+  loadSegments(o);
   // iPhone + .mkv/.avi: de pc verpakt het (zonder kwaliteitsverlies) zodat Safari en AirPlay het afspelen
   if (IS_IOS && !o.url && !/^(mp4|m4v|mov|m3u8)$/i.test(o.ext) && S.session?.ffmpeg) o.url = `/play/fmp4v/${o.kind}/${o.id}.${o.ext}/index.m3u8`;
   if (IS_IOS && !o.url && !/^(mp4|m4v|mov|m3u8)$/i.test(o.ext)) {
@@ -1946,22 +1953,50 @@ video.addEventListener('error', () => {
 video.addEventListener('ended', () => { saveProgress(); hideNextUp(); if (P.opts?.next) P.opts.next(); });
 
 // ---- Series: "Intro overslaan" in het begin, en aan het eind de volgende aflevering met aftellen ----
+// De precieze tijden van recap, intro en aftiteling komen per aflevering uit /api/segments (TheIntroDB + IntroDB).
+// Geen tijden bekend = geen knop. De knop staat er 10 s (speeltijd) en gaat dan weg als je er niet op tikt.
+const SKIP_SHOW = 10, CREDITS_WAIT = 10;
+async function loadSegments(o) {
+  const si = o.subInfo;
+  if (o.kind !== 'series' || !si) return;
+  const q = new URLSearchParams({ name: si.name || '', year: si.year || '', tmdb: si.tmdb || '', s: si.s || '', e: si.e || '' });
+  try { const sg = await api('/api/segments?' + q); if (P.opts === o) { o.segs = sg || {}; o.skipW = skipWindows(o.segs); } } catch {}
+}
+// Recap direct gevolgd door de intro (hooguit 8 s ertussen): één sprong over allebei
+function skipWindows(sg) {
+  const r = sg.recap, i = sg.intro, w = [];
+  if (r && i && i[0] >= r[0] && i[0] - r[1] <= 8) w.push({ s: r[0], e: i[1], l: 'Intro overslaan' });
+  else { if (r) w.push({ s: r[0], e: r[1], l: 'Recap overslaan' }); if (i) w.push({ s: i[0], e: i[1], l: 'Intro overslaan' }); }
+  return w;
+}
 function seriesExtras() {
   const o = P.opts;
-  if (!o || P.live || playerEl.hidden) return hideNextUp(), toggleIntro(false);
+  if (!o || P.live || playerEl.hidden) return hideNextUp(), toggleIntro(null);
   const c = curTime(), d = totalTime();
-  toggleIntro(o.kind === 'series' && !o.introSkipped && c > 5 && c < 150);
-  if (o.next && d > 60 && d - c <= 15 && !o.nextCancelled) showNextUp(Math.max(0, Math.ceil(d - c)));
+  // Terug gespoeld tot vóór een stuk: dan mag de knop daar opnieuw komen
+  for (const x of o.skipW || []) if (c < x.s - 1) { x.at = null; x.done = false; }
+  const w = (o.skipW || []).find(x => !x.done && c >= x.s - 0.5 && c < x.e - 1 && (!d || x.e < d));
+  if (w && w.at == null) w.at = c;
+  toggleIntro(w && c - w.at <= SKIP_SHOW && c >= w.at - 1 ? w : null);
+  // Aftiteling bekend (en geen extra scène erna): bij de aftiteling 10 s aftellen, dan de volgende aflevering
+  const cr = o.segs?.credits, useCr = cr && !o.segs.post && d && d - cr >= 5 && d - cr <= 420;
+  if (o.next && !o.nextCancelled && useCr && c >= cr) {
+    const left = Math.ceil(cr + CREDITS_WAIT - c);
+    if (left <= 0) { if (!o.autoNext) { o.autoNext = true; const n = o.next; hideNextUp(); saveProgress(); n(); } return; }
+    showNextUp(left);
+  } else if (o.next && !useCr && d > 60 && d - c <= 15 && !o.nextCancelled) showNextUp(Math.max(0, Math.ceil(d - c)));
   else hideNextUp();
 }
-function toggleIntro(on) {
+function toggleIntro(w) {
   let b = $('#pIntro');
-  if (!b && on) {
-    b = document.createElement('button'); b.id = 'pIntro'; b.className = 'skip-btn'; b.textContent = 'Intro overslaan';
-    b.onclick = e => { e.stopPropagation(); P.opts.introSkipped = true; toggleIntro(false); seekVod(curTime() + 80); };
+  if (!b && w) {
+    b = document.createElement('button'); b.id = 'pIntro'; b.className = 'skip-btn';
+    b.onclick = e => { e.stopPropagation(); const x = b._w; if (!x) return; x.done = true; toggleIntro(null); seekVod(x.e + 0.3); };
     playerEl.appendChild(b);
   }
-  if (b) b.hidden = !on;
+  if (!b) return;
+  b._w = w; b.hidden = !w;
+  if (w && b.textContent !== w.l) b.textContent = w.l;
 }
 function showNextUp(sec) {
   let c = $('#pNext2');
@@ -2288,6 +2323,10 @@ $('#accountBtn').onclick = async () => {
       </div>
     </div>
 
+    <div class="set-sec"><h3>Geleerd van blokkades</h3>
+      <div class="set-card" id="learnList"><div class="set-row"><span class="set-txt"><small>Laden…</small></span></div></div>
+    </div>
+
     ${pc ? `<div class="set-sec"><h3>Meer</h3>
       <div class="set-card">
         <details class="set-more"><summary class="set-row"><span class="set-txt"><b>Op je telefoon kijken</b></span><span class="chev"></span></summary>
@@ -2323,7 +2362,7 @@ $('#accountBtn').onclick = async () => {
   };
   $('#switchProfile').onclick = () => { closeTop(); setTimeout(showWho, 60); };
   renderAccounts();
-  updateHealth();
+  updateHealth(); renderLearned();
   $('#accAddBtn').onclick = () => { const f = $('#accAdd'); f.hidden = !f.hidden; if (!f.hidden) f.paste.focus(); };
   pasteFill($('#accAdd'));
   $('#accAdd').onsubmit = async e => {
@@ -2391,6 +2430,17 @@ pasteFill($('#loginForm'));
 
 // Meter "Verbinding met aanbieder": groen = verbonden, rood = je internetadres is (tijdelijk) geblokkeerd.
 // Ververst zichzelf zolang de instellingen open staan (vraagt alleen de eigen pc/app, niet de aanbieder).
+// Wat de app leerde van eerdere blokkades (en wat hij sindsdien anders doet)
+async function renderLearned() {
+  const box = $('#learnList'); if (!box) return;
+  let d = null; try { d = await (await fetch('/api/learned')).json(); } catch {}
+  if (!$('#learnList')) return;
+  const l = d?.lessons || [];
+  const when = t => new Date(t).toLocaleString('nl-NL', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  box.innerHTML = l.length
+    ? l.map(x => `<div class="set-row"><span class="set-txt"><b>${esc(when(x.t))}</b><small>${esc(x.text)}</small><small>${esc(x.fix)}</small></span></div>`).join('')
+    : `<div class="set-row"><span class="set-txt"><b>Nog geen blokkade gezien</b><small>Komt er een blokkade, dan zoekt de app uit wat hij vlak ervoor deed en doet dat daarna voorzichtiger.</small></span></div>`;
+}
 async function updateHealth() {
   const dot = $('#hDot'), txt = $('#hTxt'); if (!dot || !txt) return;
   let h = null; try { h = await (await fetch('/api/health')).json(); } catch {}
@@ -2400,6 +2450,7 @@ async function updateHealth() {
   dot.className = 'hdot ' + st;
   txt.textContent = st === 'ok' ? 'Verbonden'
     : st === 'blocked' ? `Geblokkeerd sinds ${hm(h.since)} (gaat vanzelf over)`
+    : st === 'pause' ? `Even pauze tot ${hm(h.until)} (voorkomt een blokkade)`
     : 'Nog niet bekend';
   clearTimeout(updateHealth.t);
   updateHealth.t = setTimeout(updateHealth, st === 'ok' ? 30000 : 15000);

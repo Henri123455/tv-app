@@ -16,6 +16,7 @@ const realFetch = window.fetch.bind(window); // in de app: native (geen CORS- of
 const path = { join: (...a) => a.join('/') };
 const DATA = 'data';
 const readJSON = (f, d) => { try { const v = localStorage.getItem('tv:' + f); return v == null ? d : JSON.parse(v); } catch { return d; } };
+const LEARN_FILE = 'learned'; // lessen uit blokkades
 const writeJSON = (f, v) => { try { localStorage.setItem('tv:' + f, JSON.stringify(v)); } catch {} };
 const idb = (() => {
   let dbp;
@@ -453,9 +454,13 @@ const JW_IDS = `query S($q: String!) { popularTitles(country: NL, first: 8, filt
   edges { node { objectType content(country: NL, language: "nl") { title originalTitle originalReleaseYear externalIds { imdbId tmdbId } } } } } }`;
 const SUB_HOST = /^https:\/\/[\w.-]+\.strem\.io\//;
 async function imdbOf(type, name, year, tmdb) {
-  const q = tidyTitle(name); if (!q) return '';
+  return (await extIdsOf(type, name, year, tmdb)).imdb;
+}
+// IMDb- en TMDB-nummer via JustWatch (het TMDB-nummer van de aanbieder klopt soms niet, dat van JustWatch wel)
+async function extIdsOf(type, name, year, tmdb) {
+  const q = tidyTitle(name); if (!q) return {};
   year = Number(year) || nameYear(name);
-  return cached(`imdb:${type}:${popKey(name)}:${year}:${tmdb || ''}`, async () => {
+  return cached(`ids:${type}:${popKey(name)}:${year}:${tmdb || ''}`, async () => {
     const r = await fetch('https://apis.justwatch.com/graphql', { method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(10000), body: JSON.stringify({ query: JW_IDS, variables: { q } }) });
     if (!r.ok) throw new Error('JustWatch ' + r.status);
     const want = type === 'series' ? 'SHOW' : 'MOVIE';
@@ -464,7 +469,39 @@ async function imdbOf(type, name, year, tmdb) {
     const same = n => popKey(n.content.title || '') === key || popKey(n.content.originalTitle || '') === key;
     const near = n => !year || Math.abs((n.content.originalReleaseYear || 0) - year) <= 1;
     const hit = (tmdb && hits.find(n => String(n.content.externalIds.tmdbId) === String(tmdb))) || hits.find(n => same(n) && near(n)) || (!year && hits.find(same));
-    return hit ? hit.content.externalIds.imdbId : '';
+    return hit ? { imdb: hit.content.externalIds.imdbId, tmdb: String(hit.content.externalIds.tmdbId || '') } : {};
+  }, true);
+}
+
+// ---------- Intro, recap en aftiteling per aflevering (voor "Intro overslaan" en "Volgende aflevering") ----------
+// Twee gratis databases waar kijkers de precieze tijden invullen: TheIntroDB (via TMDB-nummer) en IntroDB (via IMDb).
+// Antwoord in seconden: { recap: [van, tot] | null, intro: [van, tot] | null, credits: van | null, post: bool }.
+// Onbekend = null: dan geen knop (liever geen knop dan een sprong naar de verkeerde plek).
+async function episodeSegments(name, year, tmdb, season, episode) {
+  const s = Number(season) || 1, e = Number(episode) || 0;
+  if (!e) return {};
+  const ids = await extIdsOf('series', name, year, tmdb).catch(() => ({}));
+  const tm = ids.tmdb || tmdb, im = ids.imdb;
+  if (!tm && !im) return {};
+  return cached(`segs:${tm || ''}:${im || ''}:${s}:${e}`, async () => {
+    const get = u => fetch(u, { headers: { 'user-agent': 'tv-app' }, signal: AbortSignal.timeout(8000) }).then(r => r.ok ? r.json() : null).catch(() => null);
+    const [a, b] = await Promise.all([
+      tm ? get(`https://api.theintrodb.org/v2/media?tmdb_id=${tm}&season=${s}&episode=${e}`) : null,
+      im ? get(`https://api.introdb.app/segments?imdb_id=${im}&season=${s}&episode=${e}`) : null,
+    ]);
+    if (!a && !b) throw new Error('intro-databases niet bereikbaar'); // niet onthouden, later opnieuw
+    const fromA = k => { const x = (a?.[k] || [])[0]; return x ? [(x.start_ms || 0) / 1000, x.end_ms == null ? null : x.end_ms / 1000] : null; };
+    const fromB = k => { const x = b?.[k]; return x ? [(x.start_ms || 0) / 1000, x.end_ms == null ? null : x.end_ms / 1000] : null; };
+    // Een stuk telt als het 3 s tot 4 min duurt en in de eerste 20 minuten zit
+    const ok = r => r && r[1] != null && r[1] - r[0] >= 3 && r[1] - r[0] <= 240 && r[1] <= 1200;
+    const pick = (...l) => l.find(ok) || null;
+    const credA = fromA('credits'), credB = fromB('outro');
+    return {
+      recap: pick(fromA('recap'), fromB('recap')),
+      intro: pick(fromA('intro'), fromB('intro')),
+      credits: credA?.[0] > 300 ? credA[0] : credB?.[0] > 300 ? credB[0] : null,
+      post: !!(b?.post_credits || a?.post_credits?.length),
+    };
   }, true);
 }
 async function subtitleList(type, name, year, tmdb, season, episode) {
@@ -845,13 +882,14 @@ const hostOf = s => { try { return new URL(s).host; } catch { return String(s ||
 const accErr = (status, msg) => Object.assign(new Error(msg), { status });
 const accInfos = new Map();
 const accBusy = new Map(); // account → tot wanneer overslaan (de aanbieder zei net "vol" of gaf geen beeld)
-function accInfo(a, maxAge = 30000) {
+function accInfo(a, maxAge = T.infoAge) {
   const k = accId(a), hit = accInfos.get(k);
   // Verlopen of onbereikbaar account: maar eens per 5 minuten opnieuw vragen (anders blokkeert de aanbieder je adres)
   if (hit && maxAge > 0 && (!hit.last || !accValid(hit.last)) && hit.done) maxAge = Math.max(maxAge, 300000);
   if (hit && Date.now() - hit.t < maxAge) return hit.p;
   const e = { t: Date.now(), last: hit?.last || null };
-  e.p = apiGate('now').then(() => fetch(apiURL({}, a), { signal: AbortSignal.timeout(5000) })).then(r => { noteHealth(true); return r.json(); }, err => { noteHealth(false); throw err; }).then(j => { const u = j?.user_info || null; if (u) e.last = u; return u; }).catch(() => e.last).finally(() => { e.done = true; });
+  plog(accId(a) === accId(accOrder()[0]) ? 'info' : 'info2');
+  e.p = apiGate('now').then(() => fetch(apiURL({}, a), { signal: AbortSignal.timeout(5000) })).then(r => { noteHealth(true); if (isReject(r.status)) noteReject('account ' + r.status); return r.json(); }, err => { noteHealth(false); if (!/pauze/.test(err?.message || '')) noteReject('account geen antwoord'); throw err; }).then(j => { const u = j?.user_info || null; if (u) e.last = u; return u; }).catch(() => e.last).finally(() => { e.done = true; });
   accInfos.set(k, e);
   return e.p;
 }
@@ -915,12 +953,137 @@ const health = { okAt: 0, failAt: 0, since: 0 };
 function noteHealth(ok) {
   const now = Date.now();
   if (ok) { health.okAt = now; health.since = 0; }
-  else { health.failAt = now; if (!health.since) health.since = now; }
+  else { health.failAt = now; if (!health.since) health.since = now; if (cfg) suspectBan(); }
 }
 function healthView() {
   const blocked = health.since && health.failAt > health.okAt;
+  if (braked()) return { state: 'pause', since: 0, until: brake.until, why: brake.why, okAt: health.okAt, checked: Math.max(health.okAt, health.failAt) };
   return { state: blocked ? 'blocked' : health.okAt ? 'ok' : 'unknown', since: blocked ? health.since : 0, okAt: health.okAt, checked: Math.max(health.okAt, health.failAt) };
 }
+// ---- LEREN VAN BLOKKADES ----
+// De app houdt bij wat hij de laatste minuten aan de aanbieder vroeg (logboek). Komt er toch een blokkade (aanbieder
+// onbereikbaar terwijl internet wel werkt), dan kijkt hij in het logboek wat er vlak ervoor gebeurde, bepaalt de
+// waarschijnlijke oorzaak en zet de regels voor die oorzaak een stap strenger (hooguit 3 stappen, zodat alles blijft
+// werken: alleen wat trager/voorzichtiger). Die lessen blijven bewaard, ook na een herstart.
+const LEARN_CAUSES = {
+  schermen: 'Te veel schermen tegelijk of te snel na elkaar op hetzelfde account (eruit gegooid of "vol").',
+  zappen: 'Te veel nieuwe streams in korte tijd (snel zappen of films starten).',
+  vragen: 'Te veel vragen aan de aanbieder in korte tijd (lijsten, gids, info).',
+  weigeringen: 'De aanbieder weigerde een paar keer kort na elkaar.',
+  accounts: 'Beide accounts werden vaak kort na elkaar gecontroleerd.',
+};
+const LEARN_FIX = {
+  schermen: 'Een gestopt scherm telt nu langer als bezet, een vol account wordt langer overgeslagen en tussen streams zit meer tijd.',
+  zappen: 'Tussen het openen van streams zit nu meer tijd, en er mogen er minder per minuut.',
+  vragen: 'De app vraagt nu rustiger (meer tijd tussen vragen, minder achtergrondwerk per minuut).',
+  weigeringen: 'De noodrem grijpt nu eerder in en de pauze duurt langer.',
+  accounts: 'Het tweede account wordt nu minder vaak gecontroleerd.',
+};
+const T = {}; // huidige instellingen (standaard, of strenger na een les)
+const learned = { levels: {}, lessons: [] };
+function applyLevels() {
+  const L = c => Math.min(3, learned.levels[c] || 0), at = (c, arr) => arr[L(c)];
+  Object.assign(T, {
+    brakeHits: at('weigeringen', [3, 2, 2, 1]), brakeMin: at('weigeringen', [3, 5, 8, 12]),
+    apiGap: at('vragen', [700, 1000, 1500, 2000]), bgPerMin: at('vragen', [30, 20, 12, 8]),
+    openGap: Math.max(at('zappen', [1200, 2000, 3000, 4000]), at('schermen', [1200, 1500, 2000, 3000])),
+    openPerMin: at('zappen', [20, 12, 8, 6]),
+    holdLive: at('schermen', [1000, 2000, 3000, 4000]), holdFilm: at('schermen', [20000, 40000, 60000, 90000]),
+    busyMs: at('schermen', [60000, 120000, 180000, 300000]),
+    infoAge: at('accounts', [30000, 60000, 120000, 300000]),
+  });
+}
+function loadLearned() {
+  const d = readJSON(LEARN_FILE, null);
+  if (d && typeof d === 'object') { learned.levels = d.levels || {}; learned.lessons = d.lessons || []; }
+  applyLevels();
+}
+applyLevels();
+// Logboek: wat er de laatste 20 minuten naar de aanbieder ging
+const plogBuf = [];
+function plog(k, n) {
+  const now = Date.now();
+  plogBuf.push({ t: now, k, n: n == null ? '' : String(n).slice(0, 40) });
+  while (plogBuf.length && (plogBuf.length > 1500 || now - plogBuf[0].t > 20 * 60e3)) plogBuf.shift();
+}
+// Vlak voor de blokkade: wat gebeurde er? Score per oorzaak (1 = duidelijk te veel)
+function banMetrics(until) {
+  // Alleen wat VOOR de blokkade gebeurde; 'geen antwoord' is een gevolg van de blokkade, geen oorzaak
+  const w = plogBuf.filter(e => e.t < until - 500 && until - e.t <= 10 * 60e3 && !(e.k === 'reject' && /geen antwoord/.test(e.n)));
+  const peak = (kinds, win) => { let m = 0; const l = w.filter(e => kinds.includes(e.k)); for (let i = 0, j = 0; i < l.length; i++) { while (l[i].t - l[j].t > win) j++; m = Math.max(m, i - j + 1); } return m; };
+  const cnt = k => w.filter(e => e.k === k).length;
+  const m = { weigeringen: cnt('reject'), vol: cnt('vol'), eruit: cnt('kick'), films: cnt('redirect'), opens2min: peak(['open', 'redirect'], 120000), vragenPerMin: peak(['api', 'info', 'info2'], 60000), tweedeAccount: cnt('info2') };
+  const score = {
+    weigeringen: m.weigeringen / 2,
+    schermen: m.vol * 1.5 + m.eruit * 1.5 + Math.max(0, m.films - 2) / 2,
+    zappen: m.opens2min / 6,
+    vragen: m.vragenPerMin / 25,
+    accounts: m.tweedeAccount / 3,
+  };
+  return { m, score };
+}
+function learnFromBan(since) {
+  const { m, score } = banMetrics(since);
+  let causes = Object.keys(score).filter(c => score[c] >= 1);
+  const top = Object.keys(score).sort((a, b) => score[b] - score[a])[0];
+  // Niets duidelijk te veel van deze app zelf? Dan waarschijnlijk een ander apparaat of andere app op hetzelfde
+  // account (die gooien elkaar eruit): dat valt onder schermen.
+  if (!causes.length) causes = [score[top] >= 0.3 ? top : 'schermen'];
+  for (const c of causes) learned.levels[c] = Math.min(3, (learned.levels[c] || 0) + 1);
+  const atMax = causes.filter(c => learned.levels[c] >= 3);
+  learned.lessons.unshift({ t: since, causes, m,
+    text: causes.map(c => LEARN_CAUSES[c]).join(' '), fix: causes.map(c => LEARN_FIX[c]).join(' ') + (atMax.length ? ' (dit staat nu op het strengst)' : '') });
+  learned.lessons = learned.lessons.slice(0, 20);
+  applyLevels();
+  writeJSON(LEARN_FILE, learned);
+  try { console.log('[leren] blokkade om ' + new Date(since).toLocaleTimeString('nl-NL') + ': ' + causes.join(', ') + ' ' + JSON.stringify(m)); } catch {}
+}
+// Blokkade herkennen: de aanbieder geeft geen antwoord meer, maar internet werkt wel. Twee keer controleren
+// (na 45 s en nog eens na 60 s), hooguit een les per half uur.
+const banCheck = { timer: null, lastBan: 0 };
+const BAN_FIRST = 45000, BAN_SECOND = 60000;
+async function internetOk() {
+  try { const r = await fetch('https://www.gstatic.com/generate_204', { signal: AbortSignal.timeout(5000), cache: 'no-store' }); return r.status < 500; } catch { return false; }
+}
+async function providerUp() {
+  try { const u = new URL(catalogAcc().server); await fetch(u.origin + '/', { signal: AbortSignal.timeout(6000), cache: 'no-store' }); return true; } catch { return false; }
+}
+function suspectBan() {
+  if (banCheck.timer || Date.now() - banCheck.lastBan < 30 * 60e3) return;
+  const since = health.since || Date.now();
+  const step = async n => {
+    banCheck.timer = null;
+    if (health.okAt > since) return; // weer antwoord gekregen: geen blokkade
+    if (await providerUp()) return;
+    if (!(await internetOk())) return; // internet zelf ligt eruit
+    if (n < 2) { banCheck.timer = setTimeout(() => step(n + 1), BAN_SECOND); return; }
+    banCheck.lastBan = Date.now();
+    learnFromBan(since);
+  };
+  banCheck.timer = setTimeout(() => step(1), BAN_FIRST);
+}
+function learnView() { return { levels: learned.levels, lessons: learned.lessons.slice(0, 10), settings: T }; }
+// ---- NOODREM: nooit doorgaan als de aanbieder weigert ----
+// De blokkades (2026-11-25/26) kwamen steeds van een reeks geweigerde verzoeken kort na elkaar ("vol" = 509,
+// verlopen adres, verkeerde inlog, geen antwoord). Daarom: weigert de aanbieder 3 keer binnen een minuut, dan gaat er
+// een paar minuten NIETS meer naar de aanbieder (geen lijsten, geen streams, geen controles). Wat al in de app staat
+// blijft gewoon werken. Gebeurt het binnen een half uur weer, dan duurt de pauze steeds langer (3, 6, 12, 24 min).
+const brake = { hits: [], until: 0, level: 0, lastTrip: 0, why: '' };
+const BRAKE_WIN = 60000;
+function noteReject(why) {
+  const now = Date.now();
+  plog('reject', why);
+  brake.hits = brake.hits.filter(t => now - t < BRAKE_WIN); brake.hits.push(now);
+  if (brake.hits.length < T.brakeHits || now < brake.until) return;
+  brake.level = now - brake.lastTrip < 30 * 60e3 ? Math.min(brake.level + 1, 3) : 0;
+  brake.lastTrip = now; brake.hits = []; brake.why = String(why || '');
+  brake.until = now + T.brakeMin * 60e3 * 2 ** brake.level;
+  try { console.log('[noodrem] ' + brake.why + ' -> pauze tot ' + new Date(brake.until).toLocaleTimeString('nl-NL')); } catch {}
+}
+const braked = () => Date.now() < brake.until;
+const brakeErr = () => accErr(503, 'Even pauze bij de aanbieder (beveiliging tegen blokkade)');
+// Statuscodes die als "geweigerd" tellen (404 = bron bestaat niet, dat is geen weigering)
+const isReject = st => st === 401 || st === 403 || st === 429 || st === 509 || st === 512 || (st >= 500 && st !== 501);
 // ---- Rem op ALLE vragen aan de aanbieder (lijsten, info, gids, schermen tellen) ----
 // Gemeten 2026-11-26: na "Alles opnieuw laden" vuurde de app honderden vragen in een paar seconden af (gids per
 // zender, info per film/serie, sportgids) en blokkeerde de aanbieder je adres. Nu: hooguit 1 vraag per seconde,
@@ -929,9 +1092,9 @@ function healthView() {
 // Drie rijen: "nu" (wat jij aantikt: film/serie openen, gids in de speler, schermen) gaat altijd eerst,
 // dan gewone lijsten, dan achtergrondwerk.
 const apiQ = { now: [], fg: [], bg: [], last: 0, bgTimes: [], timer: null };
-const API_GAP = 700, BG_PER_MIN = 30;
 function apiGate(bg) {
   return new Promise((res, rej) => {
+    if (braked()) return rej(brakeErr());
     const q = bg === 'now' ? apiQ.now : bg ? apiQ.bg : apiQ.fg;
     q.push({ res, rej });
     // Te veel achtergrondwerk in de rij (snel scrollen)? De oudste vragen laten vallen: die kaarten zijn al uit beeld
@@ -943,26 +1106,28 @@ function pumpApi() {
   if (apiQ.timer) return;
   const now = Date.now();
   apiQ.bgTimes = apiQ.bgTimes.filter(t => now - t < 60000);
-  const canBg = apiQ.bgTimes.length < BG_PER_MIN;
+  const canBg = apiQ.bgTimes.length < T.bgPerMin;
   if (!apiQ.now.length && !apiQ.fg.length && !(canBg && apiQ.bg.length)) {
     if (apiQ.bg.length) apiQ.timer = setTimeout(() => { apiQ.timer = null; pumpApi(); }, 60000 - (now - apiQ.bgTimes[0]) + 10);
     return;
   }
-  const wait = Math.max(0, apiQ.last + API_GAP - now);
+  const wait = Math.max(0, apiQ.last + T.apiGap - now);
   apiQ.timer = setTimeout(() => {
     apiQ.timer = null; apiQ.last = Date.now();
     const next = apiQ.now.shift() || apiQ.fg.shift() || (apiQ.bgTimes.push(Date.now()), apiQ.bg.shift());
-    next?.res();
+    if (braked()) next?.rej(brakeErr()); else next?.res();
     pumpApi();
   }, wait);
 }
 // Nieuwe verbindingen rustig openen: minstens 1,2 s ertussen en hooguit 20 per minuut (anders ziet het eruit als een aanval)
 const gate = { last: 0, times: [] };
 async function connGate() {
+  if (braked()) throw brakeErr();
   const now = Date.now();
   gate.times = gate.times.filter(t => now - t < 60000);
-  if (gate.times.length >= 20) throw accErr(503, 'Even rustig aan');
-  const wait = Math.max(0, gate.last + 1200 - now);
+  if (gate.times.length >= T.openPerMin) throw accErr(503, 'Even rustig aan');
+  plog('open');
+  const wait = Math.max(0, gate.last + T.openGap - now);
   gate.last = now + wait; gate.times.push(now + wait);
   if (wait) await new Promise(r => setTimeout(r, wait));
   await apiGate(false); // ook meetellen in de algemene rem
@@ -993,7 +1158,7 @@ async function pickAccount(avoid) {
   if (!avoid) fullUntil = Date.now() + 90000;
   return { a: first || order[0], full: true };
 }
-const markBusy = (a, ms = 60000) => { if (a) accBusy.set(accId(a), Date.now() + ms); };
+const markBusy = (a, ms = T.busyMs) => { if (a) { plog('vol'); accBusy.set(accId(a), Date.now() + Math.max(ms, T.busyMs)); } };
 // Adres bij de aanbieder voor "live/123.ts", "movie/55.mkv", "timeshift/90/2026-11-25:20-00/123.m3u8".
 // sticky: zo lang (ms, verlengd bij elk gebruik) blijft hetzelfde ding op hetzelfde account. Een film moet op één
 // account blijven (elk nieuw account = een extra scherm bij de aanbieder).
@@ -1087,6 +1252,8 @@ function removeAccount(i) {
   accSticky.clear(); saveCfg(); refreshCatalog().catch(() => {});
   return { ok: true };
 }
+
+loadLearned();
 
 
 // ===================== Alleen in de app =====================
@@ -1330,6 +1497,8 @@ async function route(url, init) {
   if (p === '/api/seriesinfo') return cached('si:' + q.id, () => api({ action: 'get_series_info', series_id: q.id, _bg: 'now' }), true, 864e5);
   if (p === '/api/sport') return sportToday();
   if (p === '/api/conns') return connTotals().catch(() => ({ active: -1, max: 0 }));
+  if (p === '/api/learned') return learnView();
+  if (p === '/api/segments') return episodeSegments(q.name || '', q.year, q.tmdb, q.s, q.e).catch(() => ({}));
   if (p === '/api/subs') return subtitleList(q.type === 'series' ? 'series' : 'movie', q.name || '', q.year, q.tmdb, q.s, q.e).catch(() => []);
   if (p === '/api/epgnow') return epgNow(String(q.ids || '').split(',').filter(x => /^\d+$/.test(x)));
   if (p === '/api/extra') return titleExtra(q.type === 'series' ? 'series' : 'vod', q.name || '').catch(() => ({ imdb: 0, similar: [] }));
@@ -1360,23 +1529,27 @@ const urlAcc = new Map();
 // Deze aanbieder blokkeert je internetadres als er veel "vol"-weigeringen binnenkomen.
 const urlHold = new Map();
 async function pickURL(p, vod, avoid) {
+  if (braked()) return null; // noodrem: even niets naar de aanbieder
   const r = await streamURL(p, { sticky: vod ? STICKY_VOD : STICKY_LIVE, avoid });
   if (r.full) return null; // alles bezet: niet proberen
-  if (r.fresh) await connGate().catch(() => {});
+  if (r.fresh) try { await connGate(); } catch { return null; }
   urlAcc.set(r.url, r.acc);
   if (!urlHold.has(r.url)) urlHold.set(r.url, holdConn(r.acc, 0));
   return r.url;
 }
 function releaseURL(url, ms) { const h = urlHold.get(url); if (!h) return; urlHold.delete(url); if (ms === 0) h(); else setTimeout(h, ms == null ? 1000 : ms); }
+loadLearned();
 window.TVBackend = {
   direct: () => cfg ? { base: accBase(catalogAcc()), creds: accCreds(catalogAcc()) } : null,
   pick: (p, vod) => pickURL(p, vod),
   // Speler gestopt: dit scherm komt vrij zodra de aanbieder het loslaat (live ~4 s, film ~5 min)
   // now = meteen vrij (zappen: de nieuwe zender mag direct op hetzelfde account)
-  release: (url, vod) => releaseURL(url, vod === 'now' ? 0 : vod ? 20000 : 1000),
+  release: (url, vod) => releaseURL(url, vod === 'now' ? 0 : vod ? T.holdFilm : T.holdLive),
   // Kreeg dit adres geen beeld? Als het account vol zat: één keer het andere account, alleen als dat vrij is
   failed: async (url, p, vod) => {
-    const a = urlAcc.get(url); releaseURL(url, vod ? 20000 : 1000);
+    noteReject('telefoon: geen beeld');
+    const a = urlAcc.get(url); releaseURL(url, vod ? T.holdFilm : T.holdLive);
+    if (braked()) return null;
     if (!a || accList().length < 2) return null;
     const u = await accInfo(a, 0);
     if (u && accValid(u) && (Number(u.active_cons) || 0) < (Number(u.max_connections) || 1)) return null;
@@ -1392,10 +1565,11 @@ window.TVBackend = {
     if (!a) return null;
     const u = await accInfo(a, 0);
     if (!(u && (Number(u.active_cons) || 0) >= (Number(u.max_connections) || 1))) return null;
-    markBusy(a, 60000);
+    plog('kick'); markBusy(a);
     return (await pickURL(p, vod, a)) || 'full';
   },
   accounts: () => accList().length,
+  paused: () => braked() ? brake.until : 0, // noodrem actief: tot wanneer (ms)
 };
 warmUp();
 })();

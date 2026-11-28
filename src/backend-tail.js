@@ -240,6 +240,8 @@ async function route(url, init) {
   if (p === '/api/seriesinfo') return cached('si:' + q.id, () => api({ action: 'get_series_info', series_id: q.id, _bg: 'now' }), true, 864e5);
   if (p === '/api/sport') return sportToday();
   if (p === '/api/conns') return connTotals().catch(() => ({ active: -1, max: 0 }));
+  if (p === '/api/learned') return learnView();
+  if (p === '/api/segments') return episodeSegments(q.name || '', q.year, q.tmdb, q.s, q.e).catch(() => ({}));
   if (p === '/api/subs') return subtitleList(q.type === 'series' ? 'series' : 'movie', q.name || '', q.year, q.tmdb, q.s, q.e).catch(() => []);
   if (p === '/api/epgnow') return epgNow(String(q.ids || '').split(',').filter(x => /^\d+$/.test(x)));
   if (p === '/api/extra') return titleExtra(q.type === 'series' ? 'series' : 'vod', q.name || '').catch(() => ({ imdb: 0, similar: [] }));
@@ -270,23 +272,27 @@ const urlAcc = new Map();
 // Deze aanbieder blokkeert je internetadres als er veel "vol"-weigeringen binnenkomen.
 const urlHold = new Map();
 async function pickURL(p, vod, avoid) {
+  if (braked()) return null; // noodrem: even niets naar de aanbieder
   const r = await streamURL(p, { sticky: vod ? STICKY_VOD : STICKY_LIVE, avoid });
   if (r.full) return null; // alles bezet: niet proberen
-  if (r.fresh) await connGate().catch(() => {});
+  if (r.fresh) try { await connGate(); } catch { return null; }
   urlAcc.set(r.url, r.acc);
   if (!urlHold.has(r.url)) urlHold.set(r.url, holdConn(r.acc, 0));
   return r.url;
 }
 function releaseURL(url, ms) { const h = urlHold.get(url); if (!h) return; urlHold.delete(url); if (ms === 0) h(); else setTimeout(h, ms == null ? 1000 : ms); }
+loadLearned();
 window.TVBackend = {
   direct: () => cfg ? { base: accBase(catalogAcc()), creds: accCreds(catalogAcc()) } : null,
   pick: (p, vod) => pickURL(p, vod),
   // Speler gestopt: dit scherm komt vrij zodra de aanbieder het loslaat (live ~4 s, film ~5 min)
   // now = meteen vrij (zappen: de nieuwe zender mag direct op hetzelfde account)
-  release: (url, vod) => releaseURL(url, vod === 'now' ? 0 : vod ? 20000 : 1000),
+  release: (url, vod) => releaseURL(url, vod === 'now' ? 0 : vod ? T.holdFilm : T.holdLive),
   // Kreeg dit adres geen beeld? Als het account vol zat: één keer het andere account, alleen als dat vrij is
   failed: async (url, p, vod) => {
-    const a = urlAcc.get(url); releaseURL(url, vod ? 20000 : 1000);
+    noteReject('telefoon: geen beeld');
+    const a = urlAcc.get(url); releaseURL(url, vod ? T.holdFilm : T.holdLive);
+    if (braked()) return null;
     if (!a || accList().length < 2) return null;
     const u = await accInfo(a, 0);
     if (u && accValid(u) && (Number(u.active_cons) || 0) < (Number(u.max_connections) || 1)) return null;
@@ -302,10 +308,11 @@ window.TVBackend = {
     if (!a) return null;
     const u = await accInfo(a, 0);
     if (!(u && (Number(u.active_cons) || 0) >= (Number(u.max_connections) || 1))) return null;
-    markBusy(a, 60000);
+    plog('kick'); markBusy(a);
     return (await pickURL(p, vod, a)) || 'full';
   },
   accounts: () => accList().length,
+  paused: () => braked() ? brake.until : 0, // noodrem actief: tot wanneer (ms)
 };
 warmUp();
 })();

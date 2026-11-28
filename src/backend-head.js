@@ -16,6 +16,7 @@ const realFetch = window.fetch.bind(window); // in de app: native (geen CORS- of
 const path = { join: (...a) => a.join('/') };
 const DATA = 'data';
 const readJSON = (f, d) => { try { const v = localStorage.getItem('tv:' + f); return v == null ? d : JSON.parse(v); } catch { return d; } };
+const LEARN_FILE = 'learned'; // lessen uit blokkades
 const writeJSON = (f, v) => { try { localStorage.setItem('tv:' + f, JSON.stringify(v)); } catch {} };
 const idb = (() => {
   let dbp;
