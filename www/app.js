@@ -592,7 +592,7 @@ const metaHTML = list => list.filter(Boolean).map(x => typeof x === 'object' ? `
 function heroCarousel(hero, slides) {
   if (!slides.length) { hero.classList.add('flat'); return; }
   const ambient = $('.ambient', hero.parentElement);
-  const glow = s => { const u = s.bg || s.poster; if (ambient) ambient.style.backgroundImage = u ? `url("${u}")` : 'none'; };
+  const glow = s => { const u = s.bg || s.poster; if (ambient) ambient.style.backgroundImage = u ? `url("${u}")` : 'none'; hero._glow = u; if (!hero.closest('[hidden]')) setGlow(u); };
   hero.innerHTML = slides.map((s, i) => `<div class="hero-slide ${i ? '' : 'on'} ${s.poster ? 'poster' : ''}">
       ${s.poster
         ? `<div class="hero-bg poster-fill" style="background-image:url('${esc(sized(s.poster, 'w154'))}')"></div><img class="hero-poster" src="${esc(sized(s.poster, 'w500'))}" alt="" referrerpolicy="no-referrer" loading="lazy">`
@@ -653,6 +653,7 @@ function setTab(tab) {
   closeGrid(true);
   for (const [k, el] of Object.entries(S.pages)) el.hidden = k !== tab;
   S.pages[tab]?._showPending?.();
+  { const h = S.pages[tab]?.querySelector('.hero'); setGlow(h?._glow || ''); }
   if (!S.pages[tab] || tab === 'mine') buildPage(tab, true);
   // Elk tabblad begint weer "schoon": bovenaan, en alle rijen weer aan het begin
   window.scrollTo(0, 0);
@@ -2313,6 +2314,7 @@ $('#accountBtn').onclick = async () => {
     </div>
 
     <div class="set-sec"><h3>Weergave</h3>
+      <div class="set-card pad glass-set"><div class="glass-head"><b>Liquid glass</b><span id="glassVal">${store.get('glass', 70)}%</span></div><input type="range" id="glassRange" class="glass-range" min="0" max="100" step="5" value="${store.get('glass', 70)}"></div>
       <div class="set-card pad"><div class="seg theme-seg">${[['auto', 'Automatisch'], ['light', 'Licht'], ['dark', 'Donker']].map(([k, l]) => `<button data-theme-pick="${k}" class="${store.get('theme', 'auto') === k ? 'active' : ''}">${l}</button>`).join('')}</div></div>
     </div>
 
@@ -2344,6 +2346,8 @@ $('#accountBtn').onclick = async () => {
 
     <div class="set-sec"><div class="set-card"><button class="set-row danger" id="logoutBtn">${S.session?.app ? 'Uitloggen' : 'Uitloggen op deze pc'}</button></div></div>
   </div>`);
+  { const gr = $('#glassRange'); const upd = () => { gr.style.setProperty('--val', gr.value + '%'); $('#glassVal').textContent = gr.value + '%'; applyGlass(gr.value); };
+    gr.oninput = upd; gr.onchange = () => { store.set('glass', Number(gr.value)); upd(); setGlow(glowWant); }; upd(); }
   $$('[data-theme-pick]').forEach(b => b.onclick = () => {
     store.set('theme', b.dataset.themePick); applyTheme();
     $$('[data-theme-pick]').forEach(x => x.classList.toggle('active', x === b));
@@ -2489,6 +2493,128 @@ async function renderAccounts(given) {
     try { await api(`/api/accounts/${b.dataset.accDel}`, { method: 'DELETE' }); toast('Account weggehaald'); renderAccounts(); updateConns(); } catch (e) { toast(e.message); }
   });
 }
+
+// ================= Liquid glass: sterkte (0-100%) en de gloed van de achtergrond =================
+// --lg = sterkte (0 = gewone vlakke knoppen, niets te berekenen; 1 = vol glas). De gloed is de kleur van de grote
+// foto bovenaan: die licht zacht op in de rand en binnenkant van het glas (zoals bij Apple). De kleur wordt per foto
+// maar een keer berekend (8x8 pixels) en onthouden; daarna kost het niets meer.
+function applyGlass(v = store.get('glass', 70)) {
+  v = Math.max(0, Math.min(100, Number(v) || 0));
+  const r = document.documentElement;
+  r.style.setProperty('--lg', String(v / 100));
+  r.classList.toggle('lg-off', v === 0);
+}
+applyGlass();
+// Per plaatje een raster van 8x8 kleuren (een keer berekend, daarna onthouden). Zo krijgt het glas de kleur van het
+// stukje foto dat er ECHT achter ligt: zwart = geen gloed, grijs = zacht wit, fel = gekleurde gloed.
+const glowCache = new Map(Object.entries(store.get('glowg', {})));
+try { localStorage.removeItem('glowc'); } catch {} // oude opslag (een kleur per plaatje)
+let glowWant = '';
+async function glowOf(u) {
+  if (glowCache.has(u)) return glowCache.get(u);
+  const src = IS_APP ? u : '/api/imgp?u=' + encodeURIComponent(u);
+  const blob = await (await fetch(src)).blob();
+  const bmp = await createImageBitmap(blob);
+  const c = document.createElement('canvas'); c.width = c.height = 8;
+  const x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(bmp, 0, 0, 8, 8); bmp.close?.();
+  const d = x.getImageData(0, 0, 8, 8).data;
+  let g = '';
+  for (let i = 0; i < d.length; i += 4) g += ((1 << 24) | (d[i] << 16) | (d[i + 1] << 8) | d[i + 2]).toString(16).slice(1);
+  glowCache.set(u, g);
+  if (glowCache.size > 300) glowCache.delete(glowCache.keys().next().value);
+  store.set('glowg', Object.fromEntries([...glowCache].slice(-150)));
+  return g;
+}
+// Kleur op een plek in het plaatje (fx, fy = 0..1), gemiddeld over 2x2 vakjes
+function gridColor(g, fx, fy) {
+  const cx = Math.max(0, Math.min(6, Math.floor(fx * 8 - .5))), cy = Math.max(0, Math.min(6, Math.floor(fy * 8 - .5)));
+  let R = 0, G = 0, B = 0;
+  for (const [dx, dy] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+    const o = ((cy + dy) * 8 + cx + dx) * 6;
+    R += parseInt(g.slice(o, o + 2), 16); G += parseInt(g.slice(o + 2, o + 4), 16); B += parseInt(g.slice(o + 4, o + 6), 16);
+  }
+  return [R / 4, G / 4, B / 4];
+}
+// Van pixelkleur naar gloed: tint houden, iets voller, en sterkte naar hoe licht/fel het is (donker = bijna niets)
+function toGlow([r, g, b]) {
+  let [h, sat, l] = rgbToHsl(r, g, b);
+  const a = Math.max(0, Math.min(1, (l - .07) * 2.6)) * (.35 + .65 * Math.min(1, sat * 1.6));
+  sat = Math.min(1, sat * 1.25 + (sat > .12 ? .08 : 0));
+  return { rgb: hslToRgb(h, sat, Math.max(.5, Math.min(.72, l + .15))).map(Math.round).join(','), a: Math.round(a * 100) / 100 };
+}
+function rgbToHsl(r, g, b) {
+  r /= 255; g /= 255; b /= 255;
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2;
+  if (mx === mn) return [0, 0, l];
+  const dd = mx - mn, s = l > .5 ? dd / (2 - mx - mn) : dd / (mx + mn);
+  const h = mx === r ? (g - b) / dd + (g < b ? 6 : 0) : mx === g ? (b - r) / dd + 2 : (r - g) / dd + 4;
+  return [h / 6, s, l];
+}
+function hslToRgb(h, s, l) {
+  const q = l < .5 ? l * (1 + s) : l + s - l * s, p = 2 * l - q;
+  const f = t => { t = ((t % 1) + 1) % 1; return 255 * (t < 1 / 6 ? p + (q - p) * 6 * t : t < .5 ? q : t < 2 / 3 ? p + (q - p) * (2 / 3 - t) * 6 : p); };
+  return [f(h + 1 / 3), f(h), f(h - 1 / 3)];
+}
+// Gloed per plek in de balk: links, midden, rechts. Hooguit ~4 keer per seconde gekeken (3 punten, goedkoop).
+const GLOW_VARS = { c: ['--gr', '--gg', '--gb', '--ga'], l: ['--l1', '--l2', '--l3', '--la'], r: ['--r1', '--r2', '--r3', '--ra'] };
+const glowFail = new Set();
+let glowChain = Promise.resolve();
+function putGlow(which, rgb, a) {
+  const nav = document.querySelector('.nav'); if (!nav) return;
+  const st = nav.style, k = GLOW_VARS[which], v = rgb ? rgb.split(',') : [];
+  for (let i = 0; i < 3; i++) if (rgb && st.getPropertyValue(k[i]) !== v[i]) st.setProperty(k[i], v[i]);
+  if (st.getPropertyValue(k[3]) !== String(a)) st.setProperty(k[3], String(a));
+}
+function glowFor(u) {
+  if (glowCache.has(u)) return Promise.resolve(glowCache.get(u));
+  if (glowFail.has(u)) return Promise.resolve(null);
+  return glowChain = glowChain.then(() => new Promise(res => (window.requestIdleCallback || (f => setTimeout(f, 120)))(res, { timeout: 1200 })))
+    .then(() => glowOf(u)).catch(() => { glowFail.add(u); return null; });
+}
+// Welk plaatje ligt er op dit punt onder de balk, en waar in dat plaatje? -> { u, el }
+function imageAt(x, y) {
+  const stack = document.elementsFromPoint(x, y);
+  let n = 0;
+  for (const el of stack) {
+    if (el.closest('.nav, .conn-pill, .sheet, .player')) continue;
+    if (++n > 6) break;
+    if (el.tagName === 'IMG' && el.currentSrc && !el.currentSrc.startsWith('data:')) return { u: el.currentSrc, el };
+    const img = el.querySelector?.(':scope > img');
+    if (img?.currentSrc) return { u: img.currentSrc, el: img };
+    // Tussen twee posters (of net boven/onder): de dichtstbijzijnde poster in die rij
+    if (el.matches?.('.shelf, .grid, .row')) {
+      let best = null, bd = 1e9;
+      for (const im of el.querySelectorAll('img')) { const b = im.getBoundingClientRect(); if (!b.width || b.bottom < y || b.top > y || Math.abs((b.left + b.right) / 2 - x) > b.width) continue; const d = Math.abs((b.left + b.right) / 2 - x) + Math.abs((b.top + b.bottom) / 2 - y) / 2; if (d < bd) { bd = d; best = im; } }
+      if (best?.currentSrc) return { u: best.currentSrc, el: best };
+    }
+    if (el.style?.backgroundImage) { const m = el.style.backgroundImage.match(/url\(["']?([^"')]+)/); if (m) return { u: new URL(m[1], location.href).href, el }; }
+  }
+  return null;
+}
+let glowGen = 0;
+const glowPaused = () => !!document.querySelector('.sheet:not([hidden])') || (typeof playerEl !== 'undefined' && !playerEl.hidden);
+function sampleBar() {
+  const gen = ++glowGen;
+  if (store.get('glass', 70) === 0 || document.hidden) return;
+  // Instellingen, een detailscherm of de speler open: de balk zit eronder, dus niet meekleuren
+  if (glowPaused()) return;
+  const bar = $('.nav-pill'); if (!bar || !bar.offsetWidth) return;
+  const r = bar.getBoundingClientRect(), y = r.top + r.height / 2;
+  for (const [which, fx] of [['l', .15], ['c', .5], ['r', .85]]) {
+    const x = r.left + r.width * fx;
+    // Alleen wat er precies achter de balk ligt: zwart/leeg = geen gloed
+    const hit = imageAt(x, y), py = y;
+    if (!hit) { putGlow(which, null, 0); continue; }
+    const b = hit.el.getBoundingClientRect();
+    const px = Math.max(0, Math.min(1, (x - b.left) / (b.width || 1))), pyr = Math.max(0, Math.min(1, (py - b.top) / (b.height || 1)));
+    glowFor(hit.u).then(g => { if (gen !== glowGen || glowPaused()) return; if (!g) return putGlow(which, null, 0); const k = toGlow(gridColor(g, px, pyr)); putGlow(which, k.rgb, k.a); });
+  }
+}
+let glowTimer = 0;
+function queueGlow(ms = 250) { if (!glowTimer) glowTimer = setTimeout(() => { glowTimer = 0; sampleBar(); }, ms); }
+addEventListener('scroll', () => queueGlow(), { capture: true, passive: true });
+addEventListener('resize', () => queueGlow(400), { passive: true });
+function setGlow() { glowWant = ''; queueGlow(700); }
 
 // ================= Licht / donker =================
 const lightQuery = matchMedia('(prefers-color-scheme: light)');

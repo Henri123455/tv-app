@@ -1103,3 +1103,121 @@ input, textarea, [contenteditable], code { -webkit-user-select: text; user-selec
 
 .see-all .see-ico { height: .78em; width: auto; margin-left: 6px; transition: transform .2s; }
 .see-all:hover .see-ico { transform: translateX(2px); }
+
+/* ==========================================================================================================
+   Liquid Glass 2 (zoals iOS 26 / macOS): sterkte via Instellingen (--lg 0..1) en de gloed van de achtergrond
+   (--gr/--gg/--gb = kleur van de grote foto bovenaan). Opbouw van het glas, van boven naar onder:
+   glanslijn bovenin, zachte lichtval, gekleurde gloed die van onderen door het glas komt, en de glasrand.
+   Op de pc schijnt de inhoud er echt doorheen (vervaging); op de iPhone niet (dat kostte vloeiendheid bij het
+   scrollen): daar zit het licht in het glas zelf. Op 0% is alles weer gewoon vlak en wordt er niets berekend.
+   ========================================================================================================== */
+@property --gr { syntax: '<number>'; inherits: true; initial-value: 140; }
+@property --gg { syntax: '<number>'; inherits: true; initial-value: 150; }
+@property --gb { syntax: '<number>'; inherits: true; initial-value: 255; }
+@property --ga { syntax: '<number>'; inherits: true; initial-value: 0; }
+@property --la { syntax: '<number>'; inherits: true; initial-value: 0; }
+@property --ra { syntax: '<number>'; inherits: true; initial-value: 0; }
+@property --l1 { syntax: '<number>'; inherits: true; initial-value: 120; }
+@property --l2 { syntax: '<number>'; inherits: true; initial-value: 124; }
+@property --l3 { syntax: '<number>'; inherits: true; initial-value: 140; }
+@property --r1 { syntax: '<number>'; inherits: true; initial-value: 120; }
+@property --r2 { syntax: '<number>'; inherits: true; initial-value: 124; }
+@property --r3 { syntax: '<number>'; inherits: true; initial-value: 140; }
+:root { --lg: .7; }
+/* De gloedkleuren worden op de balk (.nav) gezet en alleen daar overgevloeid: anders rekent de browser bij elke
+   overgang de hele pagina opnieuw door. Buiten de balk is er geen gekleurde gloed (sterkte 0). */
+.nav { transition: --gr .8s ease, --gg .8s ease, --gb .8s ease, --l1 .8s ease, --l2 .8s ease, --l3 .8s ease, --r1 .8s ease, --r2 .8s ease, --r3 .8s ease, --ga .8s ease, --la .8s ease, --ra .8s ease; }
+:root, .nav {
+  --pill-glow:
+    radial-gradient(42% 130% at 10% 125%, rgba(var(--l1), var(--l2), var(--l3), calc((.55 * var(--lg)) * var(--la))), rgba(var(--l1), var(--l2), var(--l3), 0) 72%),
+    radial-gradient(42% 130% at 90% 125%, rgba(var(--r1), var(--r2), var(--r3), calc((.55 * var(--lg)) * var(--ra))), rgba(var(--r1), var(--r2), var(--r3), 0) 72%);
+  --pill-halo: -16px 8px 26px -14px rgba(var(--l1), var(--l2), var(--l3), calc((.45 * var(--lg)) * var(--la))), 16px 8px 26px -14px rgba(var(--r1), var(--r2), var(--r3), calc((.45 * var(--lg)) * var(--ra)));
+  --glow-c: var(--gr), var(--gg), var(--gb);
+  --lg2-fill:
+    linear-gradient(180deg, rgba(255,255,255, calc(.05 + .22 * var(--lg))) 0%, rgba(255,255,255, calc(.02 + .05 * var(--lg))) 40%, rgba(255,255,255, 0) 58%),
+    radial-gradient(110% 90% at 50% 125%, rgba(var(--glow-c), calc((.42 * var(--lg)) * var(--ga))), rgba(var(--glow-c), 0) 70%),
+    radial-gradient(80% 120% at 8% -20%, rgba(255,255,255, calc(.3 * var(--lg))), rgba(255,255,255, 0) 55%),
+    linear-gradient(112deg, rgba(255,255,255,0) 18%, rgba(255,255,255, calc(.09 * var(--lg))) 30%, rgba(255,255,255,0) 42%);
+  --lg2-edge:
+    inset 0 1px .5px rgba(255,255,255, calc(.22 + .6 * var(--lg))),
+    inset 0 2px 6px -3px rgba(255,255,255, calc(.35 * var(--lg))),
+    inset 0 -1px 1px rgba(var(--glow-c), calc((.12 + .5 * var(--lg)) * var(--ga))),
+    inset 1px 0 .5px rgba(255,255,255, calc(.12 * var(--lg))),
+    inset -1px 0 .5px rgba(255,255,255, calc(.12 * var(--lg))),
+    inset 0 0 0 .5px rgba(255,255,255, calc(.1 + .1 * var(--lg))),
+    inset 0 -8px 18px -10px rgba(var(--glow-c), calc((.45 * var(--lg)) * var(--ga)));
+  --lg2-halo: 0 10px 30px rgba(0,0,0,.42), 0 2px 6px rgba(0,0,0,.25), 0 6px 26px -6px rgba(var(--glow-c), calc((.38 * var(--lg)) * var(--ga)));
+  --lg2-base: rgba(24,24,28, calc(.9 - .7 * var(--lg)));
+  --lg2-blur: blur(calc(4px + 12px * var(--lg))) saturate(calc(110% + 90% * var(--lg))) brightness(calc(1 + .1 * var(--lg)));
+}
+.nav-pill, .btn.glass, .round, .row-arrow svg, .conn-pill, .nav-bell, .toast, .skip-btn, .next-up .next-no, .offline {
+  background: var(--lg2-fill), var(--lg2-base);
+  box-shadow: var(--lg2-edge), var(--lg2-halo);
+  backdrop-filter: var(--lg2-blur); -webkit-backdrop-filter: var(--lg2-blur);
+}
+.btn.glass::after, .round::after { background: linear-gradient(160deg, rgba(255,255,255, calc(.4 * var(--lg))) 0%, rgba(255,255,255,0) 40%); opacity: 1; }
+/* Vervaging kost per beeld rekenwerk: alleen de vaste balk bovenin (en korte meldingen) krijgen echte vervaging.
+   Knoppen die meescrollen of boven een spelende video staan: helder glas zonder vervaging (geen hapering). */
+.btn.glass, .round:not(.nav .round), .row-arrow svg, .skip-btn, .next-up .next-no { backdrop-filter: none; -webkit-backdrop-filter: none; }
+:root, .nav { --lg2-base-solid: rgba(26,26,30, calc(.94 - .62 * var(--lg))); }
+.btn.glass, .round:not(.nav .round), .row-arrow svg, .skip-btn, .next-up .next-no { background: var(--lg2-fill), var(--lg2-base-solid); }
+.nav-pill { background: var(--pill-glow), var(--lg2-fill), var(--lg2-base); box-shadow: var(--lg2-edge), var(--lg2-halo), var(--pill-halo); }
+.nav-pill::before { background: radial-gradient(70% 140% at 14% -30%, rgba(255,255,255, calc(.22 * var(--lg))), transparent 60%), radial-gradient(60% 120% at 90% 130%, rgba(var(--glow-c), calc((.3 * var(--lg)) * var(--ga))), transparent 65%); }
+.btn.glass:hover, .round:hover { background: var(--lg2-fill), linear-gradient(rgba(255,255,255, calc(.1 + .06 * var(--lg))), rgba(255,255,255, calc(.1 + .06 * var(--lg)))), var(--lg2-base); }
+.chip:not(.active):not(.ghost), .seg, .all-btn {
+  background: linear-gradient(180deg, rgba(255,255,255, calc(.06 + .1 * var(--lg))), rgba(255,255,255, .03) 55%, rgba(var(--glow-c), calc((.1 * var(--lg)) * var(--ga)))), rgba(255,255,255,.04);
+  box-shadow: inset 0 1px .5px rgba(255,255,255, calc(.18 + .3 * var(--lg))), inset 0 -1px .5px rgba(var(--glow-c), calc((.3 * var(--lg)) * var(--ga))), inset 0 0 0 .5px rgba(255,255,255, calc(.1 + .08 * var(--lg)));
+}
+/* iPhone: geen live-vervaging (scrollen blijft vloeiend), dus het glas iets dichter */
+@media (hover: none) and (pointer: coarse) {
+  :root, .nav { --lg2-base: rgba(26,26,30, calc(.96 - .42 * var(--lg))); }
+  .nav-pill, .btn.glass, .round, .row-arrow svg, .conn-pill, .nav-bell, .toast, .skip-btn, .next-up .next-no, .offline { backdrop-filter: none; -webkit-backdrop-filter: none; }
+  .nav-pill { background: var(--pill-glow), var(--lg2-fill), rgba(22,22,26, calc(.97 - .35 * var(--lg))); }
+  .nav-pill::before { display: block; }
+}
+@media (max-width: 760px) {
+  .nav-pill { box-shadow: var(--lg2-edge), 0 14px 36px rgba(0,0,0,.6), 0 2px 6px rgba(0,0,0,.35), 0 8px 30px -8px rgba(var(--glow-c), calc((.45 * var(--lg)) * var(--ga))), var(--pill-halo); }
+}
+/* Licht thema: wit glas, de gloed blijft (zachter) */
+[data-theme="light"], [data-theme="light"] .nav {
+  --lg2-base: rgba(255,255,255, calc(.94 - .6 * var(--lg)));
+  --lg2-base-solid: rgba(255,255,255, calc(.96 - .5 * var(--lg)));
+  --lg2-fill:
+    linear-gradient(180deg, rgba(255,255,255, calc(.5 * var(--lg))) 0%, rgba(255,255,255,0) 55%),
+    radial-gradient(110% 90% at 50% 125%, rgba(var(--glow-c), calc((.25 * var(--lg)) * var(--ga))), rgba(var(--glow-c), 0) 70%);
+  --lg2-edge: inset 0 1px .5px #fff, inset 0 -1px 1px rgba(var(--glow-c), calc((.35 * var(--lg)) * var(--ga))), inset 0 0 0 .5px rgba(0,0,0, calc(.1 - .04 * var(--lg)));
+  --lg2-halo: 0 8px 24px rgba(0,0,0,.12), 0 6px 22px -6px rgba(var(--glow-c), calc((.3 * var(--lg)) * var(--ga)));
+}
+[data-theme="light"] .nav-pill, [data-theme="light"] .btn.glass, [data-theme="light"] .round, [data-theme="light"] .row-arrow svg, [data-theme="light"] .conn-pill, [data-theme="light"] .nav-bell {
+  background: var(--lg2-fill), var(--lg2-base); box-shadow: var(--lg2-edge), var(--lg2-halo); color: #1d1d1f; }
+[data-theme="light"] .nav-pill { background: var(--pill-glow), var(--lg2-fill), var(--lg2-base); }
+@media (hover: none) and (pointer: coarse) { [data-theme="light"], [data-theme="light"] .nav { --lg2-base: rgba(255,255,255, calc(.98 - .3 * var(--lg))); } }
+/* 0% = geen glas: vlakke knoppen, niets te berekenen */
+.lg-off .nav-pill, .lg-off .btn.glass, .lg-off .round, .lg-off .row-arrow svg, .lg-off .conn-pill, .lg-off .nav-bell, .lg-off .toast, .lg-off .skip-btn, .lg-off .next-up .next-no, .lg-off .offline {
+  backdrop-filter: none; -webkit-backdrop-filter: none; background: rgba(38,38,42,.96); box-shadow: 0 6px 18px rgba(0,0,0,.35); }
+.lg-off .nav-pill::before, .lg-off .btn.glass::after, .lg-off .round::after { display: none; }
+.lg-off[data-theme="light"] .nav-pill, .lg-off[data-theme="light"] .nav-bell, .lg-off[data-theme="light"] .btn.glass, .lg-off[data-theme="light"] .round, .lg-off[data-theme="light"] .row-arrow svg, .lg-off[data-theme="light"] .conn-pill { background: #fff; box-shadow: 0 0 0 .5px rgba(0,0,0,.1), 0 4px 12px rgba(0,0,0,.08); }
+/* De schuif in Instellingen */
+.glass-set { display: grid; gap: 10px; margin-bottom: 12px; }
+.glass-head { display: flex; justify-content: space-between; align-items: baseline; }
+.glass-head span { font-variant-numeric: tabular-nums; color: var(--muted); font-weight: 600; }
+.glass-set small { color: var(--muted); font-size: 13px; }
+.glass-range { -webkit-appearance: none; appearance: none; width: 100%; height: 30px; background: transparent; margin: 0; --val: 70%; }
+.glass-range::-webkit-slider-runnable-track { height: 6px; border-radius: 3px;
+  background: linear-gradient(90deg, rgba(255,255,255,.92) var(--val), rgba(128,128,128,.28) var(--val)); }
+[data-theme="light"] .glass-range::-webkit-slider-runnable-track { background: linear-gradient(90deg, #0a84ff var(--val), rgba(128,128,128,.25) var(--val)); }
+.glass-range::-webkit-slider-thumb { -webkit-appearance: none; width: 28px; height: 28px; margin-top: -11px; border-radius: 50%;
+  background: linear-gradient(180deg, #fff, #ececf0); box-shadow: 0 3px 10px rgba(0,0,0,.35), inset 0 0 0 .5px rgba(0,0,0,.08); }
+
+/* Tekst in de balk blijft leesbaar op doorzichtig glas */
+.nav-pill button:not(.active) { text-shadow: 0 1px 3px rgba(0,0,0, calc(.55 * var(--lg))); }
+[data-theme="light"] .nav-pill button:not(.active) { text-shadow: 0 1px 2px rgba(255,255,255, calc(.6 * var(--lg))); }
+/* Minder rekenwerk: geen vervaging waar je die toch niet ziet (kleine labels op posters, panelen boven de video,
+   het kaartje boven een al vervaagde achtergrond). De vaste balk bovenin gebruikt de lichtere glasvervaging. */
+.fav-badge, .badge, .p-side, .p-msg, .sheet-card { backdrop-filter: none; -webkit-backdrop-filter: none; }
+.fav-badge { background: rgba(0,0,0,.62); }
+.p-side { background: rgba(18,18,20,.95); }
+.sheet-card { background: rgba(24,24,26,.94); }
+[data-theme="light"] .sheet-card { background: rgba(255,255,255,.96); }
+.chips-bar { backdrop-filter: var(--lg2-blur); -webkit-backdrop-filter: var(--lg2-blur); }
+.lg-off .chips-bar { backdrop-filter: none; -webkit-backdrop-filter: none; background: rgba(0,0,0,.92); }
