@@ -277,7 +277,7 @@ async function pickURL(p, vod, avoid) {
   if (r.full) return null; // alles bezet: niet proberen
   if (r.fresh) try { await connGate(); } catch { return null; }
   urlAcc.set(r.url, r.acc);
-  if (!urlHold.has(r.url)) urlHold.set(r.url, holdConn(r.acc, 0));
+  if (!urlHold.has(r.url)) urlHold.set(r.url, holdConn(r.acc, 0, lingerFor(p)));
   return r.url;
 }
 function releaseURL(url, ms) { const h = urlHold.get(url); if (!h) return; urlHold.delete(url); if (ms === 0) h(); else setTimeout(h, ms == null ? 1000 : ms); }

@@ -912,11 +912,12 @@ async function refreshCatalog() {
 // En hij telt een nieuwe verbinding pas na een paar seconden mee. Daarom houdt de app zelf bij hoeveel verbindingen
 // hij per account open heeft (en nog even daarna, zolang de aanbieder ze vasthoudt) en opent hij er nooit meer dan mag.
 const accOpen = new Map(); // account → aantal eigen verbindingen (open, of net dicht maar nog vastgehouden)
-function holdConn(a, holdMs = 4000) {
+// lingerMs = hoe lang de aanbieder dit soort verbinding na het stoppen nog meetelt (live ~3 s, film ~5 min)
+function holdConn(a, holdMs = 4000, lingerMs = 6 * 60e3) {
   if (!a) return () => {};
-  const k = accId(a); accOpen.set(k, (accOpen.get(k) || 0) + 1);
+  const k = accId(a); accOpen.set(k, (accOpen.get(k) || 0) + 1); connDirty();
   let done = false;
-  const free = () => { accOpen.set(k, Math.max(0, (accOpen.get(k) || 1) - 1)); recentOwn.set(k, [...(recentOwn.get(k) || []).filter(t => Date.now() - t < 6 * 60e3), Date.now()]); fullUntil = 0; };
+  const free = () => { accOpen.set(k, Math.max(0, (accOpen.get(k) || 1) - 1)); recentOwn.set(k, [...(recentOwn.get(k) || []).filter(u => u > Date.now()), Date.now() + lingerMs]); fullUntil = 0; connDirty(); };
   // holdMs 0 = meteen vrij (zelfde apparaat start iets anders: dan direct hetzelfde account weer gebruiken)
   return () => { if (done) return; done = true; if (holdMs > 0) setTimeout(free, holdMs); else free(); };
 }
@@ -924,7 +925,10 @@ const ownOpen = a => accOpen.get(accId(a)) || 0;
 // Net zelf gestopt? De aanbieder telt die verbinding soms nog minuten mee. Voor dit apparaat is dat scherm gewoon vrij:
 // een nieuwe stream op hetzelfde account vervangt de oude (de aanbieder gooit de oudste eruit). Dus nooit "vol" door jezelf.
 const recentOwn = new Map();
-const ownLinger = a => (recentOwn.get(accId(a)) || []).filter(t => Date.now() - t < 6 * 60e3).length;
+const ownLinger = a => (recentOwn.get(accId(a)) || []).filter(u => u > Date.now()).length;
+const ownLingerUntil = a => Math.max(0, ...(recentOwn.get(accId(a)) || []).filter(u => u > Date.now() + 20000));
+// Hoe lang de aanbieder een gestopte verbinding nog meetelt (gemeten): live .ts ~3 s, afspeellijsten ~1 min, films ~5 min
+const lingerFor = p => /^live\/.*\.ts$/.test(p) ? 8000 : /^(movie|series)\//.test(p) ? 6 * 60e3 : 90000;
 // ---- Lijsten verversen op een rustig moment ----
 // Bij het opstarten meteen (automatisch), maar niet terwijl er gekeken wordt. Eén ding tegelijk, en alles gaat
 // daarna ook nog door de rem (dus geen blokkade). De gids (epg) altijd meteen.
@@ -1195,14 +1199,40 @@ async function accountsView() {
       exp: Number(u.exp_date) || 0, active: Number(u.active_cons) || 0, max: Number(u.max_connections) || 0 };
   });
 }
-async function connTotals() {
+// ---- Schermenteller ----
+// Per account: wie kijkt er (eigen streams die we zelf bijhouden + wat de aanbieder telt aan anderen).
+// Zuinig met vragen aan de aanbieder (elke vraag telt mee voor een blokkade):
+//  - primair account: eens per minuut, en ~5 s na een eigen start/stop een keer extra (hooguit elke 15 s);
+//  - tweede account: elke 3 minuten, of elke 2 minuten als het primaire vol zit of er laatst iemand anders op keek.
+const connSeen = { dirty: 0 };
+function connDirty() { connSeen.dirty = Date.now(); }
+async function connDetail() {
   const order = accOrder(); if (!order.length) return { active: -1, max: 0 };
-  const u = await accInfo(order[0], 60000); // hooguit eens per minuut vragen
-  if (!u || !accValid(u)) return { active: -1, max: 0 };
-  let active = Number(u.active_cons) || 0, max = Number(u.max_connections) || 1;
-  for (const a of order.slice(1)) { const last = accInfos.get(accId(a))?.last; if (last && !accValid(last)) continue; active += ownOpen(a); max += knownMax(a); }
-  return { active: Math.min(active, max), max, accounts: order.length };
+  const now = Date.now(), info = a => accInfos.get(accId(a));
+  const p0 = order[0], i0 = info(p0);
+  const settled = connSeen.dirty && now - connSeen.dirty >= 5000 && (!i0 || i0.t < connSeen.dirty + 4000);
+  const u0 = await accInfo(p0, settled ? 15000 : 60000);
+  if (!u0 || !accValid(u0)) return { active: -1, max: 0 };
+  const view = (a, u) => {
+    const prov = u ? Number(u.active_cons) || 0 : null, max = Number(u?.max_connections) || knownMax(a);
+    const own = ownOpen(a), lin = ownLinger(a), others = prov == null ? 0 : Math.max(0, prov - own - lin);
+    const t = info(a)?.t || 0;
+    return { k: order.indexOf(a), name: a.name || a.username, max, own, others, linger: ownLingerUntil(a), known: prov != null, age: t ? Math.round((now - t) / 1000) : null };
+  };
+  const list = [view(p0, u0)];
+  const primaryFull = list[0].own + list[0].others >= list[0].max;
+  for (const a of order.slice(1)) {
+    const last = info(a)?.last;
+    if (last && !accValid(last)) continue;
+    const prev = last ? Math.max(0, (Number(last.active_cons) || 0) - ownOpen(a) - ownLinger(a)) : 0;
+    // Primair vol of laatst iemand anders op dit account: elke 2 min kijken; anders elke 3 min (zuinig, maar nooit blind)
+    const u = await accInfo(a, primaryFull || prev > 0 ? 120000 : 180000);
+    list.push(view(a, u));
+  }
+  const active = list.reduce((n, x) => n + Math.min(x.max, x.own + x.others), 0), max = list.reduce((n, x) => n + x.max, 0);
+  return { active, max, accounts: order.length, list };
 }
+async function connTotals() { return connDetail(); }
 async function addAccount(b) {
   const c = { server: String(b.server || '').trim() || catalogAcc().server, username: String(b.username || '').trim(), password: String(b.password || '').trim() };
   const name = String(b.name || '').trim().slice(0, 30);
@@ -1534,7 +1564,7 @@ async function pickURL(p, vod, avoid) {
   if (r.full) return null; // alles bezet: niet proberen
   if (r.fresh) try { await connGate(); } catch { return null; }
   urlAcc.set(r.url, r.acc);
-  if (!urlHold.has(r.url)) urlHold.set(r.url, holdConn(r.acc, 0));
+  if (!urlHold.has(r.url)) urlHold.set(r.url, holdConn(r.acc, 0, lingerFor(p)));
   return r.url;
 }
 function releaseURL(url, ms) { const h = urlHold.get(url); if (!h) return; urlHold.delete(url); if (ms === 0) h(); else setTimeout(h, ms == null ? 1000 : ms); }

@@ -2702,36 +2702,69 @@ function expiryReminder() {
 }
 
 // ================= Schermen in gebruik (linksboven) =================
-// Live: wie er nu echt kijkt op je abonnement. De aanbieder telt elk apparaat; dit apparaat zelf tellen we niet mee,
-// ook niet in de tijd dat de aanbieder een net gestopte verbinding nog vasthoudt.
-// Vasthouden door de aanbieder (gemeten): live (.ts) ~3 s, .m3u8 ruim een minuut, een film of aflevering ~5 minuten.
-// Dat laatste kan de app niet korter maken: de aanbieder ziet niet wanneer je een film stopt en wacht zelf af.
-const CONN_POLL = 4000, CONN_LINGER = 75000, CONN_FILM = 6 * 60e3, CONN_SETTLE = 12000;
-let connPlaying = false, connStart = 0, connFails = 0, connBusy = false;
-// Eigen gestopte films/afleveringen: de aanbieder houdt die nog ~5 minuten als scherm vast. Die zijn van jou, niet van een ander apparaat.
-let connOwn = (store.get('connOwn', []) || []).filter(x => Date.now() - x < CONN_FILM);
-function connMark(on, film) {
+// De pc (of de app zelf op de iPhone) houdt per account bij welke streams hij zelf open heeft, en van welk apparaat.
+// De aanbieder vertelt hoeveel er in totaal kijken; wat overblijft zijn andere apparaten of apps op je abonnement.
+// Een net gestopte zender telt een paar seconden mee, een film ~5 minuten (zo lang houdt de aanbieder hem vast):
+// voor jou is dat scherm wel gewoon vrij, een nieuwe stream neemt het over.
+const CONN_POLL = 4000;
+let connPlaying = false, connFails = 0, connBusy = false, connLast = null;
+function connMark(on) {
   if (on === connPlaying) return;
-  connPlaying = on; connStart = Date.now();
-  if (!on && film) { connOwn = [...connOwn.filter(x => Date.now() - x < CONN_FILM), Date.now()].slice(-3); store.set('connOwn', connOwn); }
+  connPlaying = on;
   setTimeout(updateConns, on ? 0 : 800);
+  setTimeout(updateConns, 6500); // de aanbieder telt pas na een paar seconden mee: dan nog eens kijken
 }
-// Hoeveel andere apparaten kijken: alles wat de aanbieder telt, min dit apparaat en wat het zelf nog vasthoudt
-function connOthers(active) {
-  connOwn = connOwn.filter(x => Date.now() - x < CONN_FILM);
-  const mine = (connPlaying ? 1 : 0) + connOwn.length;
-  return { n: Math.max(0, active - mine), held: connOwn.length ? connOwn[0] + CONN_FILM : 0 };
+// Per account: wie kijkt (jij, andere apparaten via deze app, onbekende apparaten) en hoeveel er vrij is
+function connSummary(c) {
+  let mine = 0, others = 0, free = 0;
+  for (const x of c.list || []) {
+    const w = x.watchers;
+    const meHere = w ? w.filter(v => v.me).length : x.own;   // telefoon-app zonder pc: alles wat hij zelf open heeft is van jou
+    const viaApp = w ? w.length - meHere : 0;
+    mine += meHere; others += viaApp + x.others;
+    free += Math.max(0, x.max - x.own - x.others);
+  }
+  if (!c.list) { others = Math.max(0, c.active - (connPlaying ? 1 : 0)); free = Math.max(0, c.max - c.active); }
+  if (connPlaying && !mine) mine = 1; // net gestart: de pc telt hem al, de aanbieder nog niet
+  return { mine, others, free };
 }
-function showConns(active, max) {
+function showConns(c) {
   const pill = $('#connPill'); if (!pill) return;
-  const { n, held } = connOthers(active), free = Math.max(0, max - active);
+  const { mine, others, free } = connSummary(c);
   pill.hidden = false;
   pill.classList.toggle('full', free <= 0);
-  pill.classList.toggle('free', n === 0 && free > 0);
-  const who = n === 0 ? (connPlaying ? 'Alleen jij kijkt' : 'Niemand kijkt') : `${n} ${n === 1 ? 'ander scherm kijkt' : 'andere schermen kijken'}`;
-  $('span', pill).textContent = `${who} · ${free > 0 ? free + ' vrij' : 'vol'}`; // alleen hoeveel er nu vrij zijn
-  pill.title = held ? 'Je laatste film houdt bij de aanbieder nog even een scherm vast (ongeveer 5 minuten na het stoppen). Dat bepaalt de aanbieder, niet de app.' : 'Schermen die nu kijken op je abonnement';
+  pill.classList.toggle('free', others === 0 && free > 0);
+  const who = others === 0 ? (mine ? 'Alleen jij kijkt' : 'Niemand kijkt') : `${others} ${others === 1 ? 'ander scherm kijkt' : 'andere schermen kijken'}`;
+  $('span', pill).textContent = `${who} · ${free > 0 ? free + ' vrij' : 'vol'}`;
+  pill.title = 'Tik voor wie er op welk account kijkt';
+  if ($('#connPop')) renderConnPop();
 }
+// Tikken op de teller: per account wie er kijkt
+function renderConnPop() {
+  const pop = $('#connPop'), c = connLast; if (!pop || !c) return;
+  const hm = t => new Date(t).toLocaleTimeString('nl-NL', { hour: '2-digit', minute: '2-digit' });
+  const ago = s => s == null ? 'nog niet gecontroleerd' : s < 5 ? 'zojuist bijgewerkt' : s < 90 ? `${s} s geleden bijgewerkt` : `${Math.round(s / 60)} min geleden bijgewerkt`;
+  pop.innerHTML = (c.list || []).map(x => {
+    const rows = [];
+    for (const v of x.watchers || []) rows.push(`<li><b>${esc(v.dev)}${v.me ? ' (jij)' : ''}</b><span>${esc(v.what)}</span></li>`);
+    if (!x.watchers && x.own) rows.push(`<li><b>Deze telefoon (jij)</b><span>Kijkt</span></li>`);
+    for (let i = 0; i < x.others; i++) rows.push('<li><b>Ander apparaat</b><span>Niet via deze app</span></li>');
+    const used = Math.min(x.max, x.own + x.others);
+    if (!rows.length) rows.push('<li class="free"><b>Vrij</b><span>Niemand kijkt</span></li>');
+    const note = x.linger ? `<p>Je laatste film telt bij de aanbieder nog mee tot ongeveer ${hm(x.linger)}. Voor jou is dit scherm wel vrij.</p>` : '';
+    return `<section><header><b>${esc(x.name)}</b><span class="${used >= x.max ? 'full' : 'ok'}">${used}/${x.max}</span></header><ul>${rows.join('')}</ul>${note}<small>${x.known ? ago(x.age) : 'Wordt pas bekeken als het eerste account vol zit'}</small></section>`;
+  }).join('') || '<section><small>Nog geen gegevens</small></section>';
+}
+$('#connPill')?.addEventListener('click', e => {
+  e.stopPropagation();
+  let pop = $('#connPop');
+  if (pop) { pop.remove(); return; }
+  pop = document.createElement('div'); pop.id = 'connPop'; pop.className = 'conn-pop';
+  $('#connPill').after(pop);
+  renderConnPop(); updateConns();
+  const close = ev => { if (!pop.contains(ev.target)) { pop.remove(); document.removeEventListener('click', close, true); } };
+  setTimeout(() => document.addEventListener('click', close, true), 0);
+});
 async function updateConns() {
   if (connBusy || !$('#connPill') || !S.session || (document.hidden && !connPlaying)) return;
   // Lukt het niet (account verlopen, aanbieder onbereikbaar)? Dan maar eens per minuut vragen: aanbieders blokkeren
@@ -2743,10 +2776,9 @@ async function updateConns() {
     const r = await fetch('/api/conns', { signal: AbortSignal.timeout(6000) });
     const c = await r.json();
     if (!r.ok || c.active < 0 || !c.max) throw 0;
-    connFails = 0;
-    // Pas als de aanbieder ons heeft kunnen zien is dit een betrouwbare telling "terwijl ik keek"
-    showConns(c.active, c.max);
-    if (P.waitFree && c.active < c.max) window.retryLive();
+    connFails = 0; connLast = c;
+    showConns(c);
+    if (P.waitFree && connSummary(c).free > 0) window.retryLive();
   } catch { if (++connFails >= 3) $('#connPill').hidden = true; } finally { connBusy = false; }
 }
 setInterval(updateConns, CONN_POLL);
