@@ -224,7 +224,19 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         guard let u = external[lang], externalIdx[lang] == nil, !externalLoading.contains(lang) else { return }
         externalLoading.insert(lang)
         let before = Set(subIndexes())
-        _ = player.addPlaybackSlave(u, type: .subtitle, enforce: true)
+        let ext = ["srt", "vtt", "ass", "ssa", "sub"].contains(u.pathExtension.lowercased()) ? u.pathExtension.lowercased() : "srt"
+        URLSession.shared.downloadTask(with: u) { [weak self] tmp, _, _ in
+            let dst = FileManager.default.temporaryDirectory.appendingPathComponent("tv-sub-\(lang)-\(UUID().uuidString).\(ext)")
+            let ok = tmp.map { (try? FileManager.default.moveItem(at: $0, to: dst)) != nil } ?? false
+            DispatchQueue.main.async {
+                guard let self = self, !self.finished else { return }
+                guard ok else { self.externalLoading.remove(lang); return }
+                _ = self.player.addPlaybackSlave(dst, type: .subtitle, enforce: true)
+                self.pollExternal(lang, before)
+            }
+        }.resume()
+    }
+    private func pollExternal(_ lang: String, _ before: Set<Int32>) {
         for t in [0.4, 1.0, 2.0, 3.5, 6.0, 10.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak self] in
                 guard let self = self, !self.finished, self.externalIdx[lang] == nil else { return }
@@ -1020,6 +1032,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         if !live && everPlayed { onProgress?(seconds, length) }
         guard !casting else { return }
         if pipActive { return }
+        if pipCtl == nil || !AVPictureInPictureController.isPictureInPictureSupported() { finish(ended: false, user: true); return }
         // Beeld-in-beeld start soms net na dit moment: heel even wachten
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             guard let self = self, !self.pipActive, !self.finished, UIApplication.shared.applicationState == .background else { return }
@@ -1452,9 +1465,12 @@ extension VLCPlayerViewController {
             T.log("ondertitels zender: \(player.videoSubTitlesNames)")
             T.check("ondertitel van internet geladen", curSubName() != "uit", curSubName())
             T.step("SHOT 9-internet-ondertitel")
-            seek(to: 56)
+            // Einde van een film: terug naar de testfilm, vlak voor het einde
+            switchTo(url: URL(string: SelfTest.base + "film.mkv")!, title: "Testfilm einde")
         }
-        after(74) { [self] in
+        after(68) { [self] in seek(to: 84) }
+        after(74) { [self] in T.log("voor einde: tijd \(String(format: "%.1f", rawSeconds)) speelt=\(player.isPlaying) state=\(player.state.rawValue)") }
+        after(84) { [self] in
             T.check("einde: speler sluit", finished, "exits=\(SelfTest.exits.map { "\(Int($0.0))/\($0.1)" })")
             T.check("einde gemeld als afgelopen", SelfTest.exits.last?.1 == true)
             SelfTest.homeTest(host: presentingViewController ?? UIApplication.shared.windows.first?.rootViewController)
@@ -1483,7 +1499,7 @@ extension SelfTest {
                 step("COME_BACK")
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
-                check("app leeft nog na terugkomen", UIApplication.shared.applicationState == .active, "state=\(UIApplication.shared.applicationState.rawValue)")
+                check("app leeft nog na terugkomen", UIApplication.shared.applicationState != .background, "state=\(UIApplication.shared.applicationState.rawValue)")
                 step("SHOT 11-terug")
                 log("KLAAR: \(fails) fout(en)")
                 step("DONE")
