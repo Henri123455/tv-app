@@ -125,6 +125,9 @@ public class VLCPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    // Zelftest in de simulator (alleen met TV_SELFTEST=1)
+    override public func load() { SelfTest.startIfWanted { [weak self] in self?.bridge?.viewController } }
+
     @objc func play(_ call: CAPPluginCall) {
         guard let s = call.getString("url"), let url = URL(string: s) else { call.reject("Geen geldig adres"); return }
         let title = call.getString("title") ?? ""
@@ -1340,3 +1343,132 @@ final class ScrubThumbs: NSObject, VLCMediaThumbnailerDelegate {
 
 // Tijden (in seconden) van recap, intro en begin aftiteling; post = er komt nog een scène na de aftiteling
 struct Segments { let recap: (Double, Double)?; let intro: (Double, Double)?; let credits: Double?; let post: Bool }
+
+// ================= ZELFTEST (alleen in de testversie, alleen met TV_SELFTEST=1 in de simulator) =================
+// Speelt eigen testfilmpjes af (geen aanbieder) en controleert de speler stap voor stap.
+// Regels "STEP:" zijn seintjes voor de bouwmachine (schermafbeelding maken, naar beginscherm, terug naar de app).
+enum SelfTest {
+    static let base = "https://raw.githubusercontent.com/Henri123455/tv-app/vlc4-test/selftest/"
+    static var fails = 0
+    static func log(_ s: String) { print("SELFTEST " + s); fflush(stdout) }
+    static func check(_ name: String, _ ok: Bool, _ detail: String = "") {
+        if !ok { fails += 1 }
+        log("CHECK \(ok ? "OK  " : "FAIL") \(name)\(detail.isEmpty ? "" : " — " + detail)")
+    }
+    static func step(_ s: String) { print("STEP:" + s); fflush(stdout) }
+    static var exits: [(Double, Bool, Bool)] = []
+
+    static func startIfWanted(from vcHost: @escaping () -> UIViewController?) {
+        guard ProcessInfo.processInfo.environment["TV_SELFTEST"] == "1" else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+            guard let host = vcHost() else { log("geen hoofdscherm"); step("DONE"); return }
+            let vc = VLCPlayerViewController(url: URL(string: base + "film.mkv")!, title: "Testfilm", start: 0, live: false)
+            vc.series = true
+            vc.nextTitle = "Aflevering 2"
+            vc.onExit = { t, ended, len, user in exits.append((t, ended, user)); log("onExit t=\(Int(t)) ended=\(ended) user=\(user) len=\(Int(len))") }
+            vc.setSegments(Segments(recap: nil, intro: (5, 15), credits: 80, post: false))
+            VLCPlayerViewController.current = vc
+            vc.modalPresentationStyle = .fullScreen
+            host.present(vc, animated: true)
+            vc.selfTestRun()
+        }
+    }
+}
+
+extension VLCPlayerViewController {
+    private func after(_ t: Double, _ f: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + t, execute: f) }
+    private func curSubName() -> String {
+        let idx = player.currentVideoSubTitleIndex
+        guard idx >= 0, let i = player.videoSubTitlesIndexes.firstIndex(where: { $0.int32Value == idx }) else { return "uit" }
+        return player.videoSubTitlesNames[i]
+    }
+    private func curAudioName() -> String {
+        let idx = player.currentAudioTrackIndex
+        guard let i = player.audioTrackIndexes.firstIndex(where: { $0.int32Value == idx }) else { return "?" }
+        return player.audioTrackNames[i]
+    }
+    func selfTestRun() {
+        let T = SelfTest.self
+        T.log("start: film.mkv (2 geluidssporen, 3 ondertitels, zwarte balken)")
+        after(9) { [self] in
+            T.check("film speelt", everPlayed && rawSeconds > 2, "tijd \(String(format: "%.1f", rawSeconds)) s")
+            T.check("geen spinner meer", !spinner.isAnimating)
+            T.log("ondertitels: \(player.videoSubTitlesNames)")
+            T.log("geluid: \(player.audioTrackNames)")
+            T.check("Nederlandse ondertitel aan (niet forced)", curSubName().contains("Nederlands") && !curSubName().contains("Forced"), curSubName())
+            T.check("geluid zonder audiodescriptie", !curAudioName().contains("Description"), curAudioName())
+            T.check("knop Intro overslaan zichtbaar", !introButton.isHidden, introButton.title(for: .normal) ?? "")
+            T.check("beeld past in scherm", videoView.frame.width > 0 && videoView.frame.height > 0, "\(videoView.frame)")
+            T.check("beeld-in-beeld klaar (VLC 4)", pipCtl != nil)
+            T.step("SHOT 1-film-intro")
+            skipIntro()
+        }
+        after(13) { [self] in
+            T.check("intro overgeslagen", rawSeconds >= 14.5 && rawSeconds < 22, "tijd \(String(format: "%.1f", rawSeconds))")
+            T.check("knop weg na overslaan", introButton.isHidden)
+            T.step("SHOT 2-na-intro")
+            seek(to: 40)
+        }
+        after(17) { [self] in
+            T.check("doorspoelen naar 40 s", rawSeconds >= 39 && rawSeconds < 46, "tijd \(String(format: "%.1f", rawSeconds))")
+            pausePlayback()
+        }
+        after(19) { [self] in
+            let t = rawSeconds
+            T.check("pauze", !player.isPlaying, "isPlaying=\(player.isPlaying)")
+            after(1.5) { [self] in T.check("tijd staat stil in pauze", abs(rawSeconds - t) < 0.3, "\(t) -> \(rawSeconds)") }
+        }
+        after(22) { [self] in resumePlayback() }
+        after(25) { [self] in
+            T.check("verder na pauze", player.isPlaying && rawSeconds > 41, "tijd \(String(format: "%.1f", rawSeconds))")
+            T.step("SHOT 3-na-pauze")
+        }
+        // Zwarte balken worden gemeten na 12 en 30 s speeltijd van de speler
+        after(36) { [self] in
+            T.check("zwarte balken weggeknipt", cropped, "crop=\(crop)")
+            T.step("SHOT 4-balken")
+            T.check("nog niet gestopt", !finished)
+            // Naar het beginscherm: beeld-in-beeld moet vanzelf starten en de speler mag niet stoppen
+            T.step("GO_HOME")
+        }
+        after(44) { [self] in
+            T.check("zwevend venster aan na wegvegen", pipActive, "pipActive=\(pipActive)")
+            T.check("speler niet gestopt op achtergrond", !finished)
+            T.check("speelt door op achtergrond", player.isPlaying, "tijd \(String(format: "%.1f", rawSeconds))")
+            T.step("SHOT 5-zwevend")
+            T.step("COME_BACK")
+        }
+        after(52) { [self] in
+            T.check("na terugkomen nog in speler", !finished && player.isPlaying, "pip=\(pipActive) tijd \(String(format: "%.1f", rawSeconds))")
+            if pipActive { pipCtl?.stopPictureInPicture() }
+            T.step("SHOT 6-terug")
+            // Aftiteling bij 80 s: aftellen naar volgende aflevering
+            seek(to: 79)
+        }
+        after(57) { [self] in
+            T.check("knop Volgende aflevering bij aftiteling", !nextButton.isHidden, nextButton.title(for: .normal) ?? "")
+            T.step("SHOT 7-volgende")
+            nextCancelled = true; nextButton.isHidden = true
+            // Zappen naar een "zender" (ander bestand) in dezelfde speler
+            setExternal(["nl": URL(string: SelfTest.base + "ext.srt")!])
+            switchTo(url: URL(string: SelfTest.base + "zender.ts")!, title: "Testzender")
+        }
+        after(64) { [self] in
+            T.check("zappen: niet gestopt", !finished, "exits=\(SelfTest.exits.count)")
+            T.check("zappen: nieuwe zender speelt", player.isPlaying && everPlayed, "tijd \(String(format: "%.1f", rawSeconds))")
+            T.step("SHOT 8-zender")
+        }
+        after(76) { [self] in
+            T.log("ondertitels zender: \(player.videoSubTitlesNames)")
+            T.check("ondertitel van internet geladen", curSubName() != "uit", curSubName())
+            T.step("SHOT 9-internet-ondertitel")
+            seek(to: 56)
+        }
+        after(90) { [self] in
+            T.check("einde: speler sluit", finished, "exits=\(SelfTest.exits.map { "\(Int($0.0))/\($0.1)" })")
+            T.check("einde gemeld als afgelopen", SelfTest.exits.last?.1 == true)
+            T.log("KLAAR: \(SelfTest.fails) fout(en)")
+            T.step("DONE")
+        }
+    }
+}

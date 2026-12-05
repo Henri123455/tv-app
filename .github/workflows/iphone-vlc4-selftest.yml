@@ -1,0 +1,123 @@
+# Bouwt de iPhone-app (TV.ipa) op een Mac van GitHub. Gratis; duurt ongeveer 10 minuten.
+# Start vanzelf als je iets aan de app verandert, of met de hand: Actions -> "iPhone-app bouwen" -> Run workflow.
+# De app is niet ondertekend; SideStore ondertekent hem op je iPhone met je eigen Apple ID.
+name: iPhone-app ZELFTEST in simulator (VLC 4)
+
+on:
+  push:
+    branches: [vlc4-test]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Onderdelen installeren
+        run: npm install
+
+      - name: Repo-naam in de app (voor de Netflix Top 10 Nederland)
+        run: echo "window.TV_REPO = '${{ github.repository }}'; window.TV_BUILD = '1.${{ github.run_number }}';" > www/build-info.js
+
+      - name: iPhone-project maken (met de VLC-speler)
+        run: |
+          npx cap add ios
+          sed -i '' "s/# Add your Pods here/pod 'VLCKit', '4.0.0a26'/" ios/App/Podfile
+          # Chromecast (Google Cast SDK) heeft minstens iOS 14 nodig
+          perl -0pi -e "s/(pod 'VLCKit'[^\n]*)/\$1\n  pod 'google-cast-sdk', '~> 4.8'/" ios/App/Podfile
+          sed -i '' "s/platform :ios, '13.0'/platform :ios, '15.0'/" ios/App/Podfile
+          sed -i '' 's/IPHONEOS_DEPLOYMENT_TARGET = 13.0;/IPHONEOS_DEPLOYMENT_TARGET = 15.0;/g' ios/App/App.xcodeproj/project.pbxproj
+          grep -n "VLCKit\|google-cast\|platform :ios" ios/App/Podfile
+          npx cap sync ios
+
+      - name: Eigen hoofdscherm en VLC-speler (thuisbalk verbergen, .mkv afspelen)
+        run: |
+          cp resources/MainViewController.swift resources/VLCPlayer.swift ios/App/App/
+          ruby -e "require 'xcodeproj'; p = Xcodeproj::Project.open('ios/App/App.xcodeproj'); t = p.targets.find { |x| x.name == 'App' }; g = p.main_group.find_subpath('App', false); refs = ['MainViewController.swift', 'VLCPlayer.swift'].map { |n| g.new_reference(n) }; t.add_file_references(refs); p.save"
+          sed -i '' 's/customClass="CAPBridgeViewController" customModule="Capacitor"/customClass="MainViewController" customModule="App" customModuleProvider="target"/' ios/App/App/Base.lproj/Main.storyboard
+          grep -o 'customClass="[A-Za-z]*"' ios/App/App/Base.lproj/Main.storyboard
+
+      - name: Instellingen (http-streams, geluid op de achtergrond, VLC, icoon)
+        run: |
+          PL=ios/App/App/Info.plist
+          # Alleen NSAllowsArbitraryLoads: staan ...ForMedia of ...InWebContent er ook in, dan negeert iOS deze sleutel
+          # en worden http-verbindingen naar de aanbieder geblokkeerd ("Server niet bereikbaar")
+          /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" $PL || true
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" $PL
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" $PL
+          /usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity" $PL
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" $PL || true
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" $PL || true
+          /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes array" $PL || true
+          /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes:0 string vlc-x-callback" $PL || true
+          # Chromecast: tv's in je wifi mogen gezocht worden
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices array" $PL || true
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:0 string _googlecast._tcp" $PL || true
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:1 string _CC1AD845._googlecast._tcp" $PL || true
+          /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string \"TV zoekt je Chromecast of tv in je wifi om beeld naar je tv te sturen.\"" $PL || true
+          /usr/libexec/PlistBuddy -c "Print :NSLocalNetworkUsageDescription" $PL || true
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName TV" $PL || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string TV" $PL
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.65.${{ github.run_number }}" $PL || true
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 650${{ github.run_number }}" $PL || true
+          ICON=ios/App/App/Assets.xcassets/AppIcon.appiconset
+          rm -f $ICON/*
+          cp resources/icon-1024.png $ICON/icon-1024.png
+          cat > $ICON/Contents.json <<'EOF'
+          {"images":[{"filename":"icon-1024.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}
+          EOF
+
+      - name: Bouwen voor de simulator
+        run: |
+          cd ios/App
+          xcodebuild -workspace App.xcworkspace -scheme App -configuration Debug -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/dd" build \
+            CODE_SIGNING_ALLOWED=NO > "$RUNNER_TEMP/build.log" 2>&1 || { grep -E "error:" "$RUNNER_TEMP/build.log" | head -n 60; exit 1; }
+          grep -E "BUILD SUCCEEDED" "$RUNNER_TEMP/build.log"
+
+      - name: Zelftest in iPhone-simulator
+        run: |
+          APP=$(find "$RUNNER_TEMP/dd/Build/Products" -name App.app -path "*iphonesimulator*" | head -n 1)
+          echo "app: $APP"
+          DEV=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; l=[x for k,v in d.items() if 'iOS' in k for x in v if x['name'].startswith('iPhone')]; print(l[-1]['udid']); print(l[-1]['name'], file=sys.stderr)")
+          xcrun simctl boot "$DEV"
+          xcrun simctl bootstatus "$DEV" -b
+          xcrun simctl install "$DEV" "$APP"
+          mkdir -p shots
+          SIMCTL_CHILD_TV_SELFTEST=1 xcrun simctl launch --console-pty "$DEV" nl.tvapp.speler > log.txt 2>&1 &
+          n=0
+          for t in $(seq 1 300); do
+            sleep 1
+            tr -d '\r' < log.txt | grep '^STEP:' > steps.txt || true
+            total=$(wc -l < steps.txt)
+            while [ "$n" -lt "$total" ]; do
+              n=$((n+1))
+              st=$(sed -n "${n}p" steps.txt | cut -c6-)
+              echo "[$t s] $st"
+              case "$st" in
+                SHOT*) xcrun simctl io "$DEV" screenshot "shots/$(echo "$st" | cut -c6-).png" > /dev/null 2>&1 ;;
+                GO_HOME) xcrun simctl launch "$DEV" com.apple.Preferences > /dev/null ;;
+                COME_BACK) xcrun simctl launch "$DEV" nl.tvapp.speler > /dev/null ;;
+                DONE) break 2 ;;
+              esac
+            done
+          done
+          xcrun simctl io "$DEV" screenshot shots/z-einde.png > /dev/null 2>&1 || true
+          echo "=========== UITKOMST ==========="
+          tr -d '\r' < log.txt | grep -E "SELFTEST|VLCPlayer|Fatal|crash" | head -n 200
+
+      - name: Logboek en schermafbeeldingen bewaren
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zelftest
+          path: |
+            shots
+            log.txt
