@@ -194,7 +194,9 @@ async function choose(p) {
   for (const el of Object.values(S.pages)) el.remove();
   S.pages = {};
   startApp();
-  const [f, h] = await Promise.all([api('/api/me/favs').catch(() => null), api('/api/me/history').catch(() => null)]);
+  const [f, h, weg] = await Promise.all([api('/api/me/favs').catch(() => null), api('/api/me/history').catch(() => null), api('/api/gone').catch(() => [])]);
+  // Titels die de aanbieder zeker heeft weggehaald (pc controleert dat): ook uit wat op dit apparaat bewaard staat
+  if (Array.isArray(weg) && weg.length) { const w = new Set(weg); S.hist = S.hist.filter(x => !w.has(x.k)); S.favs = S.favs.filter(x => !w.has(x.k)); }
   // Samenvoegen in plaats van overschrijven: per titel telt de nieuwste plek (pc of telefoon), zo gaat er nooit iets verloren
   const merged = h ? mergeHist(S.hist, h) : null;
   const changed = (f && JSON.stringify(f) !== JSON.stringify(S.favs)) || (merged && JSON.stringify(merged) !== JSON.stringify(S.hist));
@@ -1321,6 +1323,17 @@ async function openMovie(it) {
   loadingSheet(it);
   let info = {};
   try { info = await getInfo('vod', it.id); } catch {}
+  // Geen info (bijv. een oude CAM-versie die de aanbieder heeft weggehaald, of even druk): die van een andere versie
+  // van dezelfde film gebruiken, zodat je toch beschrijving, lengte, acteurs en trailer ziet
+  if (!info.info || Array.isArray(info.info)) {
+    try {
+      const vs = await api(`/api/versions?type=vod&id=${encodeURIComponent(it.id)}&name=${encodeURIComponent(it.n)}`);
+      for (const v of vs.filter(v => String(v.id) !== String(it.id)).slice(0, 2)) {
+        const ai = await getInfo('vod', v.id).catch(() => null);
+        if (ai && ai.info && !Array.isArray(ai.info)) { info = { ...ai, movie_data: info.movie_data || ai.movie_data, _from: v, _gone: !info.movie_data }; break; }
+      }
+    } catch {}
+  }
   const md = info.movie_data || {};
   const raw = Array.isArray(info.info) ? {} : info.info || {};
   const i = metaMatches(it.n, raw) ? raw : { duration_secs: raw.duration_secs, duration: raw.duration };
@@ -1349,8 +1362,10 @@ async function openMovie(it) {
   const go = (start, v, rest) => playVod({ kind: 'movie', id: v ? v.id : it.id, ext: v ? v.e || 'mp4' : ext, hq: v ? !!v.hq : !!it.hq, start, duration: dur, title: tidyName(i.name || it.n), sub: (i.releasedate || '').slice(0, 4), favKey: k,
     subInfo: { type: 'movie', name: i.o_name || i.name || it.n, year: (i.releasedate || '').slice(0, 4) || nameYearOf(it.n), tmdb: i.tmdb_id || '' },
     item: v ? { ...it, hq: v.hq, alt: rest.map(x => ({ id: x.id, e: x.e })) } : it, hist: { k: hk, type: 'vod', id: it.id, n: it.n, i: it.i } });
-  $('#mPlay').onclick = () => go(resume);
-  $('#mRestart') && ($('#mRestart').onclick = () => go(0));
+  // Deze versie bestaat niet meer bij de aanbieder: de andere versie afspelen
+  const alive = info._gone ? info._from : undefined;
+  $('#mPlay').onclick = () => go(resume, alive, []);
+  $('#mRestart') && ($('#mRestart').onclick = () => go(0, alive, []));
   addTvButton(() => go(resume));
   sourceButton('vod', it, () => it.id, (v, rest) => go(resume, v, rest));
 }

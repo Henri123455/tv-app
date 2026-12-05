@@ -1383,6 +1383,45 @@ async function listCats(type, ids) {
 const COLORS = ['#ff375f', '#0a84ff', '#30d158', '#ff9f0a', '#bf5af2', '#64d2ff', '#ffd60a', '#ac8e68'];
 const profiles = () => readJSON('profiles', []);
 const profData = id => readJSON('prof:' + id, { favs: [], history: [] });
+// ---- Weggehaalde films/series uit Verder kijken en Mijn lijst halen (zelfde regels als op de pc) ----
+// Alleen als het ZEKER weg is: niet in de complete, verse lijst (minder dan 6 uur oud, groot genoeg) EN de aanbieder
+// zegt zelf bij dat nummer dat er niets is. Op de telefoon alleen als de complete lijst toch al geladen is (zoeken,
+// Alle films): nooit extra 30 MB downloaden alleen hiervoor. Eén keer per dag.
+let gone = new Set(readJSON('weg', []));
+const notGone = l => (Array.isArray(l) ? l : []).filter(x => !gone.has(x.k || (x.type + ':' + x.id)));
+async function checkGone() {
+  if (!cfg || braked()) return false;
+  const sets = {};
+  for (const type of ['vod', 'series']) {
+    const h = cache.get('l6:' + type + ':all'), l = fullReady[type];
+    if (!h || !Array.isArray(l) || Date.now() - h.t > 6 * 3600e3 || l.length < (type === 'vod' ? 5000 : 1000)) continue;
+    sets[type] = new Set(l.map(x => String(x.id)));
+  }
+  if (!Object.keys(sets).length) return false;
+  const cand = new Map();
+  for (const p of profiles()) { const d = profData(p.id); for (const x of [...(d.history || []), ...(d.favs || [])]) {
+    const k = x.k || (x.type + ':' + x.id);
+    if ((x.type === 'vod' || x.type === 'series') && sets[x.type] && !sets[x.type].has(String(x.id)) && !gone.has(k)) cand.set(k, x);
+  } }
+  let n = 0;
+  for (const [k, x] of [...cand].slice(0, 10)) {
+    try {
+      const j = x.type === 'vod' ? await api({ action: 'get_vod_info', vod_id: x.id, _bg: 1 }) : await api({ action: 'get_series_info', series_id: x.id, _bg: 1 });
+      const empty = x.type === 'vod' ? !j?.movie_data?.stream_id : !Object.keys(j?.episodes || {}).length && (!j?.info || Array.isArray(j.info) || !j.info.name);
+      if (empty) { gone.add(k); n++; }
+    } catch {}
+  }
+  if (n) {
+    writeJSON('weg', [...gone]);
+    for (const p of profiles()) { const d = profData(p.id); d.history = notGone(d.history); d.favs = notGone(d.favs); writeJSON('prof:' + p.id, d); }
+  }
+  return true;
+}
+function dailyGone() {
+  if (Date.now() - (readJSON('weg-controle', 0) || 0) < 24 * 3600e3) return;
+  checkGone().then(ok => { if (ok) writeJSON('weg-controle', Date.now()); }).catch(() => {});
+}
+setTimeout(() => { dailyGone(); setInterval(dailyGone, 3600e3); }, 3 * 60e3);
 const newId = () => [...crypto.getRandomValues(new Uint8Array(5))].map(b => b.toString(16).padStart(2, '0')).join('');
 
 const searchCache = new Map();
@@ -1472,11 +1511,12 @@ async function route(url, init) {
     localStorage.removeItem('tv:prof:' + m[1]);
     return { ok: true };
   }
+  if (p === '/api/gone') return [...gone];
   if ((m = p.match(/^\/api\/me\/(favs|history)$/))) {
     if (!profileId || !profiles().some(x => x.id === profileId)) throw new HttpError(400, 'Geen profiel');
     const d = profData(profileId);
-    if (method === 'PUT') { const b = body(); d[m[1]] = Array.isArray(b) ? b.slice(0, 500) : []; writeJSON('prof:' + profileId, d); return { ok: true }; }
-    return d[m[1]] || [];
+    if (method === 'PUT') { const b = body(); d[m[1]] = notGone(b).slice(0, 500); writeJSON('prof:' + profileId, d); return { ok: true }; }
+    return notGone(d[m[1]]);
   }
 
   if (!cfg) throw new HttpError(401, 'Niet ingelogd');
