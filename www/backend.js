@@ -50,22 +50,24 @@ function apiURL(params, c = catalogAcc()) {
 
 // Cache: geheugen + IndexedDB; verouderd wordt op de achtergrond ververst (je wacht er nooit op)
 const cache = new Map();
+// Lege film-info ("info": []) geeft de aanbieder soms als het druk is: niet bewaren, na 10 min opnieuw proberen
+const weakInfo = (key, v) => /^vi:/.test(key) && (!v || !v.info || Array.isArray(v.info));
 function cached(key, fn, disk = false, ttl = TTL) {
   const dkey = () => (cfg ? cfg.username : '') + '|' + key;
   const refresh = hit => {
     if (hit.busy) return; hit.busy = true;
-    fn().then(v => { cache.set(key, { t: Date.now(), p: Promise.resolve(v) }); if (disk) idb.set(dkey(), { t: Date.now(), v }); }).catch(() => { hit.busy = false; });
+    fn().then(v => { const w = weakInfo(key, v); cache.set(key, { t: Date.now(), p: Promise.resolve(v), weak: w }); if (disk && !w) idb.set(dkey(), { t: Date.now(), v }); }).catch(() => { hit.busy = false; });
   };
   const hit = cache.get(key);
-  if (hit) { if (Date.now() - hit.t > ttl && !hit.queued) { hit.queued = true; scheduleRefresh(key, () => refresh(hit)); } return hit.p; }
+  if (hit) { if (Date.now() - hit.t > (hit.weak ? 10 * 60e3 : ttl) && !hit.queued) { hit.queued = true; scheduleRefresh(key, () => refresh(hit)); } return hit.p; }
   const entry = { t: Date.now(), p: null };
   entry.p = (async () => {
     if (disk) {
       const d = await idb.get(dkey());
-      if (d) { entry.t = d.t; if (Date.now() - d.t > ttl && !entry.queued) { entry.queued = true; scheduleRefresh(key, () => refresh(entry)); } return d.v; }
+      if (d && !weakInfo(key, d.v)) { entry.t = d.t; if (Date.now() - d.t > ttl && !entry.queued) { entry.queued = true; scheduleRefresh(key, () => refresh(entry)); } return d.v; }
     }
     const v = await fn();
-    if (disk) idb.set(dkey(), { t: Date.now(), v });
+    if (weakInfo(key, v)) entry.weak = true; else if (disk) idb.set(dkey(), { t: Date.now(), v });
     return v;
   })();
   cache.set(key, entry);
@@ -85,19 +87,20 @@ async function api(params) {
   for (let attempt = 0; ; attempt++) {
     // Eerst de rem (rustig aan bij de aanbieder, anders blokkeert hij je adres; _bg = achtergrondwerk, mag wachten),
     // pas daarna een plekje in de rij. Zo staat wat jij aantikt nooit achter achtergrondwerk te wachten.
-    await apiGate(params._bg === 'now' ? 'now' : !!params._bg);
+    await apiGate(params._bg === 'now' ? 'now' : !!params._bg, params._tag);
     try {
       // Wat jij aantikt hoeft niet te wachten op een vrij plekje (grote lijsten kunnen die lang bezet houden)
-      const run = params._bg === 'now' ? (fn => fn()) : limited;
+      const run = params._bg === 'now' || params._tag ? (fn => fn()) : limited;
       return await run(async () => {
-        const r = await realFetch(apiURL(params), { signal: AbortSignal.timeout(!params.category_id && /streams$|^get_series$/.test(params.action || '') ? 120000 : 30000) });
+        const r = await realFetch(apiURL(params), { signal: AbortSignal.timeout(!params.category_id && /streams$|^get_series$/.test(params.action || '') ? 120000 : params._bg === 'now' ? 10000 : 30000) });
         noteHealth(true);
         if (!r.ok) throw new Error('API ' + r.status);
         return r.json();
       });
     } catch (e) {
       if (e?.name === 'TypeError' || /fetch failed|timeout|abort/i.test(String(e?.message || e))) noteHealth(false);
-      if (attempt >= 1) throw e;
+      // Wat jij aantikt: geen antwoord = niet nog eens proberen (anders sta je een minuut naar een laadscherm te kijken)
+      if (attempt >= 1 || (params._bg === 'now' && /timeout|abort|fetch failed/i.test(String(e?.message || e?.name || e)))) throw e;
       await new Promise(r => setTimeout(r, 3000));
     }
   }
@@ -382,11 +385,15 @@ function seriesYear(info, name) {
   const i = Array.isArray(info?.info) ? {} : info?.info || {};
   return Math.max(air, nameYear(name)) || yearIn(i.releaseDate || i.release_date) || 0;
 }
+// Groepsvragen (jaartallen, plaatjes, gids op de kaarten) hooguit ~2 s laten wachten: wat dan nog niet binnen is,
+// komt op de achtergrond binnen en vraagt de app later nog eens. Anders houden ze de (maar 6) verbindingen van de
+// browser minutenlang bezet (achtergrondwerk mag maar ~20 per minuut) en blijft alles laden, ook Instellingen.
+const soon = (p, ms = 2000) => Promise.race([p, new Promise(r => setTimeout(r, ms))]);
 async function seriesYears(ids, names = {}) {
   const out = {};
-  await Promise.all(ids.slice(0, 16).map(async id => {
-    try { out[id] = seriesYear(await cached('si:' + id, () => api({ action: 'get_series_info', series_id: id, _bg: 1 }), true), names[id]); } catch {}
-  }));
+  await soon(Promise.all(ids.slice(0, 16).map(async id => {
+    try { out[id] = seriesYear(await cached('si:' + id, () => api({ action: 'get_series_info', series_id: id, _bg: 1, _tag: 'si:' + id }), true), names[id]); } catch { out[id] = 0; }
+  })));
   return out;
 }
 
@@ -427,12 +434,12 @@ async function titleExtra(type, name) {
 const artNames = s => { try { const o = JSON.parse(s || '{}'); return o && typeof o === 'object' ? o : {}; } catch { return {}; } };
 async function artFor(type, ids, names = {}) {
   const out = {};
-  await Promise.all(ids.slice(0, 24).map(async id => {
+  await soon(Promise.all(ids.slice(0, 24).map(async id => {
     try {
       out[id] = await cached(`art3:${type}:${id}`, async () => {
         const j = type === 'vod'
-          ? await cached('vi:' + id, () => api({ action: 'get_vod_info', vod_id: id, _bg: 1 }), true)
-          : await cached('si:' + id, () => api({ action: 'get_series_info', series_id: id, _bg: 1 }), true);
+          ? await cached('vi:' + id, () => api({ action: 'get_vod_info', vod_id: id, _bg: 1, _tag: 'vi:' + id }), true)
+          : await cached('si:' + id, () => api({ action: 'get_series_info', series_id: id, _bg: 1, _tag: 'si:' + id }), true);
         const i = Array.isArray(j.info) ? {} : j.info || {};
         const tries = [...new Set((type === 'vod' ? [i.movie_image, i.cover_big] : [i.cover]).map(fixIcon).filter(Boolean))];
         for (const u of tries) if (await imageOk(u)) return u;
@@ -443,7 +450,7 @@ async function artFor(type, ids, names = {}) {
         return '';
       }, true, 7 * 864e5);
     } catch { out[id] = ''; }
-  }));
+  })));
   return out;
 }
 
@@ -525,14 +532,16 @@ async function subtitleList(type, name, year, tmdb, season, episode) {
 // ---------- Nu op tv: per zender wat er nu is en wat er hierna komt (voor de kaarten bij Live TV) ----------
 async function epgNow(ids) {
   const out = {};
-  await Promise.all(ids.slice(0, 24).map(async id => {
+  let late = true;
+  await soon(Promise.all(ids.slice(0, 24).map(async id => {
     try {
       const j = await cached('epg:' + id, () => api({ action: 'get_short_epg', stream_id: id, limit: 4, _bg: 1 }));
       const l = (j.epg_listings || []).map(e => ({ t: decodeB64(e.title), s: Number(e.start_timestamp), e: Number(e.stop_timestamp) }));
       const now = Date.now() / 1000, i = l.findIndex(x => x.s <= now && x.e > now);
       if (i >= 0) out[id] = { t: l[i].t, s: l[i].s, e: l[i].e, n: l.slice(i + 1).find(x => x.t && x.t !== l[i].t)?.t || '' };
     } catch {}
-  }));
+  })).then(() => { late = false; }));
+  if (late) out._late = 1; // niet alles binnen: de app vraagt de rest later nog eens
   return out;
 }
 
@@ -1096,18 +1105,32 @@ const isReject = st => st === 401 || st === 403 || st === 429 || st === 509 || s
 // Drie rijen: "nu" (wat jij aantikt: film/serie openen, gids in de speler, schermen) gaat altijd eerst,
 // dan gewone lijsten, dan achtergrondwerk.
 const apiQ = { now: [], fg: [], bg: [], last: 0, bgTimes: [], allTimes: [], timer: null };
-function apiGate(bg) {
+function apiGate(bg, tag) {
   return new Promise((res, rej) => {
     if (braked()) return rej(brakeErr());
     const q = bg === 'now' ? apiQ.now : bg ? apiQ.bg : apiQ.fg;
-    q.push({ res, rej });
+    q.push({ res, rej, tag });
+    // Wacht de rij op een lange pauze (minuutgrens) en komt er iets wat jij aantikt? Niet laten wachten.
+    if (bg === 'now' && apiQ.timer && apiQ.long) { clearTimeout(apiQ.timer); apiQ.timer = null; }
     // Te veel achtergrondwerk in de rij (snel scrollen)? De oudste vragen laten vallen: die kaarten zijn al uit beeld
     while (apiQ.bg.length > 40) apiQ.bg.shift().rej(new Error('te druk'));
     pumpApi();
   });
 }
+// Wat al klaarstond (bijv. info die alvast werd opgehaald toen je muis over een film ging) en nu echt wordt
+// geopend: naar voren, zodat je er niet op wacht.
+function promoteApi(tag) {
+  for (const q of [apiQ.bg, apiQ.fg]) {
+    const i = q.findIndex(e => e.tag === tag);
+    if (i < 0) continue;
+    apiQ.now.unshift(q.splice(i, 1)[0]);
+    if (apiQ.timer && apiQ.long) { clearTimeout(apiQ.timer); apiQ.timer = null; }
+    return pumpApi();
+  }
+}
 function pumpApi() {
   if (apiQ.timer) return;
+  apiQ.long = false;
   const now = Date.now();
   apiQ.bgTimes = apiQ.bgTimes.filter(t => now - t < 60000);
   // Gemeten 2026-12-05: bij het opstarten zonder bewaarde lijsten gingen er 38 vragen in een minuut uit en blokkeerde
@@ -1118,6 +1141,7 @@ function pumpApi() {
   if (!apiQ.now.length && !(canAll && apiQ.fg.length) && !(canBg && apiQ.bg.length)) {
     if (apiQ.bg.length || apiQ.fg.length) {
       const oldest = !canAll ? apiQ.allTimes[0] : apiQ.bgTimes[0];
+      apiQ.long = true;
       apiQ.timer = setTimeout(() => { apiQ.timer = null; pumpApi(); }, Math.max(50, 60000 - (now - oldest) + 10));
     }
     return;
@@ -1533,8 +1557,15 @@ async function route(url, init) {
   if (p === '/api/top') return top10(['live', 'vod', 'series'].includes(q.type) ? q.type : 'live');
   if (p === '/api/archive/channels') return archiveChannels();
   if (p === '/api/archive/day') return archiveDay(q.id, q.date);
-  if (p === '/api/vodinfo') return cached('vi:' + q.id, () => api({ action: 'get_vod_info', vod_id: q.id, _bg: 'now' }), true, 7 * 864e5);
-  if (p === '/api/seriesinfo') return cached('si:' + q.id, () => api({ action: 'get_series_info', series_id: q.id, _bg: 'now' }), true, 864e5);
+  // pre=1: alvast (vinger op een kaart, banner): achtergrondwerk. Zonder pre: echt geopend, dan gaat hij voor
+  // (ook als hij al als achtergrondwerk in de rij stond, bijv. voor een jaartal of poster).
+  if (p === '/api/vodinfo' || p === '/api/seriesinfo') {
+    const vod = p === '/api/vodinfo', k = (vod ? 'vi:' : 'si:') + q.id;
+    const pr = cached(k, () => api({ action: vod ? 'get_vod_info' : 'get_series_info', [vod ? 'vod_id' : 'series_id']: q.id, _bg: q.pre ? true : 'now', _tag: k }), true, vod ? 7 * 864e5 : 864e5);
+    if (!q.pre) { promoteApi(k); return pr; }
+    pr.catch(() => {});
+    return (await Promise.race([pr.catch(() => null), new Promise(r => setTimeout(() => r(null), 30))])) || { pending: 1 };
+  }
   if (p === '/api/sport') return sportToday();
   if (p === '/api/conns') return connTotals().catch(() => ({ active: -1, max: 0 }));
   if (p === '/api/learned') return learnView();

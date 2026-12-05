@@ -114,6 +114,7 @@ async function flushYears() {
   try {
     const m = await api(`/api/seriesyears?ids=${ids.join(',')}&names=${encodeURIComponent(JSON.stringify(names))}`);
     rememberYears(m);
+    for (const id of ids) if (!(id in m)) setTimeout(() => { if (document.querySelector(`[data-sy="${CSS.escape(id)}"]`)) { yearQueue.add(id); flushYears(); } }, 20000);
     for (const [id, y] of Object.entries(m)) if (y) $$(`[data-sy="${CSS.escape(id)}"]`).forEach(el => { el.textContent = el.textContent.replace(YEAR_RE, '') + ` (${y})`; el.removeAttribute('data-sy'); });
   } catch {}
   yearBusy = false;
@@ -331,7 +332,7 @@ async function flushNow() {
   if (!ids.length) return;
   try {
     const r = await api('/api/epgnow?ids=' + ids.join(','));
-    for (const id of ids) nowCache.set(id, { d: r[id] || null, at: Date.now() });
+    for (const id of ids) if (id in r || !r._late) nowCache.set(id, { d: r[id] || null, at: Date.now() });
     for (const card of nowSeen) if (ids.includes(card.dataset.k.split(':')[1])) drawNow(card);
   } catch {}
   if (nowQueue.size) flushNow();
@@ -397,6 +398,8 @@ function flushArt() {
       const names = Object.fromEntries(part.map(id => [id, items.get(favKey(type, id))?.n || $(`.card[data-k="${CSS.escape(favKey(type, id))}"] .name`)?.textContent || '']));
       api(`/api/art?type=${type}&ids=${part.join(',')}&names=${encodeURIComponent(JSON.stringify(names))}`).then(m => {
         for (const [id, url] of Object.entries(m)) if (url && !badArt.has(url)) applyArt(type, id, url);
+        // Nog niet binnen (server haalt het op de achtergrond op): over 20 s nog eens vragen
+        for (const id of part) if (!(id in m)) setTimeout(() => { artTried.delete(favKey(type, id)); needArt(type, id); }, 20000);
       }).catch(() => {});
     }
   }
@@ -414,10 +417,18 @@ function applyArt(type, id, url) {
 
 // Detailinfo alvast ophalen zodra je over een titel gaat of erop tikt: openen voelt direct
 const infoCache = new Map();
-function getInfo(type, id) {
-  const k = type + ':' + id;
-  if (!infoCache.has(k)) infoCache.set(k, api(`/api/${type === 'vod' ? 'vodinfo' : 'seriesinfo'}?id=${id}`).catch(e => { infoCache.delete(k); throw e; }));
-  return infoCache.get(k);
+// pre = alvast (muis erover, banner): telt bij de aanbieder als achtergrondwerk. Echt openen terwijl "alvast" nog
+// wacht: nog een keer vragen zonder pre, dan zet de server hem vooraan.
+function getInfo(type, id, pre = false) {
+  const k = type + ':' + id, url = `/api/${type === 'vod' ? 'vodinfo' : 'seriesinfo'}?id=${id}`;
+  const e = infoCache.get(k);
+  if (e && !(e.pre && !e.done && !pre)) return e.p;
+  const p = api(url + (pre ? '&pre=1' : '')).then(v => { if (v && v.pending) { if (infoCache.get(k)?.p === p) infoCache.delete(k); } return v; })
+    .catch(err => { if (infoCache.get(k)?.p === p) infoCache.delete(k); throw err; });
+  const n = { p, pre, done: false };
+  p.then(() => { n.done = true; }, () => {});
+  infoCache.set(k, n);
+  return p;
 }
 let hoverTimer;
 const prefetchFrom = e => {
@@ -425,7 +436,7 @@ const prefetchFrom = e => {
   const [type, id] = card.dataset.k.split(':');
   if (type === 'live') return;
   clearTimeout(hoverTimer);
-  hoverTimer = setTimeout(() => getInfo(type, id).catch(() => {}), e.type === 'touchstart' ? 0 : 120);
+  hoverTimer = setTimeout(() => getInfo(type, id, true).catch(() => {}), e.type === 'touchstart' ? 0 : 120);
 };
 document.addEventListener('pointerover', prefetchFrom, { passive: true });
 document.addEventListener('touchstart', prefetchFrom, { passive: true });
@@ -840,7 +851,7 @@ async function heroPicks(type, nl) {
   if (type === 'vod') {
     const l = await cachedApi('/api/latest');
     const pool = [...l.filter(x => x.r >= 6), ...l].filter((x, i, a) => a.indexOf(x) === i).slice(0, 10);
-    const infos = await Promise.all(pool.map(x => api('/api/vodinfo?id=' + x.id).catch(() => ({}))));
+    const infos = await Promise.all(pool.map(x => getInfo('vod', x.id).catch(() => ({}))));
     const bgs = await Promise.all(infos.map((f, n) => f.info && metaMatches(pool[n].n, f.info) ? firstLandscape(f.info.backdrop_path || [], 900) : null));
     const all = pool.map((it, n) => ({ it, text: (infos[n].info && metaMatches(it.n, infos[n].info) && (infos[n].info.plot || infos[n].info.description)) || '', bg: bgs[n] }));
     return [...all.filter(s => s.bg), ...all.filter(s => !s.bg && s.it.i)].slice(0, 5);
