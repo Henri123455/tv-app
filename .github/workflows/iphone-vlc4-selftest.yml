@@ -103,15 +103,15 @@ jobs:
               echo "[$t s] $st"
               case "$st" in
                 SHOT*) xcrun simctl io "$DEV" screenshot "shots/$(echo "$st" | cut -c6-).png" > /dev/null 2>&1 ;;
-                GO_HOME) xcrun simctl launch "$DEV" com.apple.Preferences > /dev/null ;;
-                COME_BACK) xcrun simctl launch "$DEV" nl.tvapp.speler > /dev/null ;;
+                GO_HOME) xcrun simctl launch "$DEV" com.apple.Preferences > /dev/null; sleep 4; xcrun simctl io "$DEV" screenshot shots/10b-beginscherm.png > /dev/null 2>&1; sleep 4; xcrun simctl launch "$DEV" nl.tvapp.speler > /dev/null ;;
+                COME_BACK) true ;;
                 DONE) break 2 ;;
               esac
             done
           done
           xcrun simctl io "$DEV" screenshot shots/z-einde.png > /dev/null 2>&1 || true
           echo "=========== UITKOMST ==========="
-          tr -d '\r' < log.txt | grep -E "SELFTEST|VLCPlayer|Fatal|crash" | head -n 200
+          tr -d '\r' < log.txt | grep -E "SELFTEST|VLCPlayer|Fatal|crash|Assertion|libvlc.*error" | head -n 200
 
       - name: Logboek en schermafbeeldingen bewaren
         if: always()
