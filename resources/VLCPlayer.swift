@@ -3,7 +3,55 @@ import AVFoundation
 import AVKit
 import Capacitor
 import GoogleCast
-import MobileVLCKit
+import VLCKit
+
+// ---- VLC 4: de oude manier van sporen kiezen (nummers) nagebootst met de nieuwe sporenlijst ----
+// Elk spoor krijgt een vast nummer op basis van zijn id, zodat een later toegevoegde ondertitel de rest niet verschuift.
+private var vlcIds: [String: Int32] = [:]
+private func vlcId(_ t: VLCMediaPlayerTrack) -> Int32 {
+    if let i = vlcIds[t.trackId] { return i }
+    let i = Int32(vlcIds.count); vlcIds[t.trackId] = i; return i
+}
+private func vlcLabel(_ t: VLCMediaPlayerTrack) -> String { "\(t.trackName) [\(t.language ?? "")]" }
+extension VLCMediaPlayer {
+    var videoSubTitlesIndexes: [NSNumber] { [NSNumber(value: -1)] + textTracks.map { NSNumber(value: vlcId($0)) } }
+    var videoSubTitlesNames: [String] { ["Disable"] + textTracks.map(vlcLabel) }
+    var currentVideoSubTitleIndex: Int32 {
+        get { textTracks.first(where: { $0.isSelected }).map(vlcId) ?? -1 }
+        set { if let t = textTracks.first(where: { vlcId($0) == newValue }) { t.isSelectedExclusively = true } else { deselectAllTextTracks() } }
+    }
+    var audioTrackIndexes: [NSNumber] { audioTracks.map { NSNumber(value: vlcId($0)) } }
+    var audioTrackNames: [String] { audioTracks.map(vlcLabel) }
+    var currentAudioTrackIndex: Int32 {
+        get { audioTracks.first(where: { $0.isSelected }).map(vlcId) ?? -1 }
+        set { audioTracks.first(where: { vlcId($0) == newValue })?.isSelectedExclusively = true }
+    }
+}
+
+// ---- Beeld-in-beeld (VLC 4): het beeldvlak meldt zich bij VLC aan als geschikt voor beeld-in-beeld.
+// Veeg je naar je beginscherm terwijl er iets speelt, dan gaat het beeld vanzelf zweven (iOS doet dat zelf).
+final class PipVideoView: UIView, VLCPictureInPictureDrawable {
+    weak var owner: VLCPlayerViewController?
+    func mediaController() -> VLCPictureInPictureMediaControlling! { owner?.pipBridge }
+    func pictureInPictureReady() -> ((VLCPictureInPictureWindowControlling?) -> Void)! {
+        return { [weak self] ctl in
+            DispatchQueue.main.async { self?.owner?.pipReady(ctl) }
+        }
+    }
+}
+final class PipBridge: NSObject, VLCPictureInPictureMediaControlling {
+    weak var player: VLCMediaPlayer?
+    weak var owner: VLCPlayerViewController?
+    func play() { DispatchQueue.main.async { self.owner?.pipPlay(true) } }
+    func pause() { DispatchQueue.main.async { self.owner?.pipPlay(false) } }
+    func seek(by offset: Int64, completion: (() -> Void)!) {
+        guard let p = player, p.jump(withOffset: Int32(clamping: offset), completion: completion) else { completion?(); return }
+    }
+    func mediaLength() -> Int64 { owner?.pipLive == true ? 0 : Int64(player?.media?.length.intValue ?? 0) }
+    func mediaTime() -> Int64 { Int64(player?.time.intValue ?? 0) }
+    func isMediaSeekable() -> Bool { owner?.pipLive == true ? false : (player?.isSeekable ?? false) }
+    func isMediaPlaying() -> Bool { player?.isPlaying ?? false }
+}
 
 // Ingebouwde VLC-speler (zoals in UHF): speelt ook .mkv/.avi, HEVC-zenders en streams met een verkeerd label af,
 // die Apple's eigen speler weigert. Schermvullend en liggend, met eigen bediening.
@@ -248,12 +296,13 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         titleLabel.text = title
         showHint(title)
         everPlayed = false; startChecked = false; subsApplied = false; lastBars = nil; audioChecked = false
-        if cropped { player.videoCropGeometry = nil; cropped = false; crop = (0, 0, 0, 0) }
+        if cropped { player.setCropRatioWithNumerator(0, denominator: 0); cropped = false; crop = (0, 0, 0, 0) }
         spinner.startAnimating()
-        let media = VLCMedia(url: newURL)
+        guard let media = VLCMedia(url: newURL) else { return }
         media.addOption(":network-caching=\(Self.liveCaching)")
         Self.audioOptions(media)
         media.addOption(":adaptive-logic=highest")
+        ignoreStopUntil = Date().addingTimeInterval(3)
         player.media = media
         player.play()
         scheduleBarChecks()
@@ -320,7 +369,33 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private let subsButton = UIButton(type: .system)
     private var subsApplied = false
     private var subsSeen = 0
-    private let videoView = UIView()
+    private let videoView = PipVideoView()
+    lazy var pipBridge: PipBridge = { let b = PipBridge(); b.player = player; b.owner = self; return b }()
+    private var pipCtl: VLCPictureInPictureWindowControlling?
+    private var pipActive = false
+    var pipLive: Bool { live }
+    func pipReady(_ ctl: VLCPictureInPictureWindowControlling?) {
+        pipCtl = ctl
+        ctl?.stateChangeEventHandler = { [weak self] started in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.pipActive = started
+                // Zwevend venster dicht (kruisje) terwijl de app op de achtergrond is: stoppen en het scherm vrijgeven.
+                // Op het pijltje (terug naar de app) gaat hij gewoon verder in de speler.
+                if !started {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                        guard let self = self, !self.pipActive, !self.finished, UIApplication.shared.applicationState == .background else { return }
+                        self.finish(ended: false, user: true)
+                    }
+                }
+            }
+        }
+    }
+    func pipPlay(_ on: Bool) {
+        guard !finished else { return }
+        if on { resumePlayback() } else { pausePlayback() }
+        pipCtl?.invalidatePlaybackState()
+    }
     private let controls = UIView()
     private let playButton = UIButton(type: .system)
     private let slider = UISlider()
@@ -358,6 +433,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         view.backgroundColor = .black
 
         videoView.frame = view.bounds
+        videoView.owner = self
         videoView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(videoView)
 
@@ -576,7 +652,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         tap2.delegate = self
         controls.addGestureRecognizer(tap2)
 
-        let media = VLCMedia(url: url)
+        let media = VLCMedia(url: url)!
         media.addOption(":network-caching=\(live ? Self.liveCaching : 2000)")
         Self.audioOptions(media)
         // Bij afspeellijsten met meerdere kwaliteiten (o.a. "HQ"-films): altijd de hoogste, het originele beeld
@@ -606,13 +682,10 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private func fitVideo() {
         let b = view.bounds
         var size = player.videoSize
-        if let track = (player.media?.tracksInformation as? [[String: Any]])?.first(where: { ($0[VLCMediaTracksInformationType] as? String) == VLCMediaTracksInformationTypeVideo }),
-           let w = (track[VLCMediaTracksInformationVideoWidth] as? NSNumber)?.doubleValue,
-           let h = (track[VLCMediaTracksInformationVideoHeight] as? NSNumber)?.doubleValue, w > 0, h > 0 {
+        if let v = (player.videoTracks.first(where: { $0.isSelected }) ?? player.videoTracks.first)?.video, v.width > 0, v.height > 0 {
             // Anamorfe films (bijv. DVD's): pixelverhouding meenemen
-            let num = (track[VLCMediaTracksInformationSourceAspectRatio] as? NSNumber)?.doubleValue ?? 0
-            let den = (track[VLCMediaTracksInformationSourceAspectRatioDenominator] as? NSNumber)?.doubleValue ?? 0
-            size = CGSize(width: w * (num > 0 && den > 0 ? num / den : 1), height: h)
+            let num = Double(v.sourceAspectRatio), den = Double(v.sourceAspectRatioDenominator)
+            size = CGSize(width: Double(v.width) * (num > 0 && den > 0 ? num / den : 1), height: Double(v.height))
         }
         // Zwarte balken die in de film zelf zitten zijn weggeknipt: dan telt alleen het echte beeld
         size = CGSize(width: size.width * (1 - crop.left - crop.right), height: size.height * (1 - crop.top - crop.bottom))
@@ -663,7 +736,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         let cw = Int((CGFloat(width) * (1 - 2 * l)).rounded()) & ~1, ch = Int((CGFloat(height) * (1 - 2 * t)).rounded()) & ~1
         let cx = Int((CGFloat(width) * l).rounded()), cy = Int((CGFloat(height) * t).rounded())
         guard cw > width / 3, ch > height / 3 else { return }
-        player.videoCropGeometry = strdup("\(cw)x\(ch)+\(cx)+\(cy)")
+        _ = (cx, cy); player.setCropRatioWithNumerator(UInt32(cw), denominator: UInt32(ch))
         crop = (t, t, l, l)
         cropped = true
         videoView.frame = .zero // opnieuw passend maken
@@ -793,11 +866,12 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         pausedAt = nil
         if live, paused > 1.5, let u = player.media?.url {
             spinner.startAnimating()
-            let media = VLCMedia(url: u)
+            guard let media = VLCMedia(url: u) else { return }
             media.addOption(":network-caching=\(Self.liveCaching)")
             media.addOption(":adaptive-logic=highest")
             Self.audioOptions(media)
             audioChecked = false
+            ignoreStopUntil = Date().addingTimeInterval(3)
             player.media = media
             player.play()
             return
@@ -818,7 +892,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         DispatchQueue.main.async { [weak self] in
             guard let self = self, !self.finished, !self.casting else { return }
             if type == .began {
-                self.wasPlayingBeforeInterruption = self.player.isPlaying || self.player.state == .buffering
+                self.wasPlayingBeforeInterruption = self.player.isPlaying || self.player.state == .opening
                 if self.wasPlayingBeforeInterruption { self.pausePlayback() }
             } else if self.wasPlayingBeforeInterruption {
                 self.wasPlayingBeforeInterruption = false
@@ -876,12 +950,13 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         scrubLabel.isHidden = true
         scrubImage.isHidden = true
         let len = length
-        if len > 0 { seek(to: Double(slider.value) * len) } else { player.position = slider.value }
+        if len > 0 { seek(to: Double(slider.value) * len) } else { player.position = Double(slider.value) }
         scheduleHide()
     }
     @objc private func closeTapped() { finish(ended: false, user: true) }
     @objc private func pipTapped() {
         guard !finished else { return }
+        if let c = pipCtl { c.startPictureInPicture(); return }
         finished = true
         let t = everPlayed ? seconds : 0
         player.stop()
@@ -939,7 +1014,12 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     @objc private func leftApp() {
         if !live && everPlayed { onProgress?(seconds, length) }
         guard !casting else { return }
-        finish(ended: false, user: true)
+        if pipActive { return }
+        // Beeld-in-beeld start soms net na dit moment: heel even wachten
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self = self, !self.pipActive, !self.finished, UIApplication.shared.applicationState == .background else { return }
+            self.finish(ended: false, user: true)
+        }
     }
 
     @objc private func routeChanged() {
@@ -1003,6 +1083,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private func finish(ended: Bool, user: Bool = false) {
         if finished { return }
         finished = true
+        if pipActive { pipCtl?.stopPictureInPicture() }
         hideTimer?.invalidate()
         sleepTimer?.invalidate()
         thumbs?.stop(); thumbs = nil
@@ -1012,13 +1093,16 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         closeQuickly { [weak self] in self?.onExit?(t, ended, len, user) }
     }
 
-    func mediaPlayerStateChanged(_ aNotification: Notification) {
-        switch player.state {
-        case .buffering, .opening: if !player.isPlaying { spinner.startAnimating() }
+    private var ignoreStopUntil = Date.distantPast
+    func mediaPlayerStateChanged(_ newState: VLCMediaPlayerState) {
+        switch newState {
+        case .opening: if !player.isPlaying { spinner.startAnimating() }
         case .playing: spinner.stopAnimating(); everPlayed = true; fitVideo()
-        case .ended where casting, .error where casting:
+        case .stopped where casting, .error where casting:
             break // speelt op de tv: de (gepauzeerde) telefoon-stream mag wegvallen
-        case .ended:
+        case .stopped where Date() < ignoreStopUntil:
+            break // wij wisselden zelf van zender/bron: de oude stopt, dat is geen einde
+        case .stopped:
             // Alleen echt "afgelopen" als we bij het einde zijn; valt de stream halverwege weg, dan onthouden waar je was
             finish(ended: length <= 0 || seconds >= length - 120)
         case .error:
@@ -1217,7 +1301,7 @@ final class ScrubThumbs: NSObject, VLCMediaThumbnailerDelegate {
             }
         } else {
             guard length > 0 else { busy = false; return }
-            let th = VLCMediaThumbnailer(media: VLCMedia(url: url), andDelegate: self)
+            let th = VLCMediaThumbnailer(media: VLCMedia(url: url)!, andDelegate: self)
             th.thumbnailWidth = 416
             th.thumbnailHeight = 234
             th.snapshotPosition = Float(min(0.99, max(0.0, Double(t) / length)))

@@ -1,0 +1,104 @@
+# Bouwt de iPhone-app (TV.ipa) op een Mac van GitHub. Gratis; duurt ongeveer 10 minuten.
+# Start vanzelf als je iets aan de app verandert, of met de hand: Actions -> "iPhone-app bouwen" -> Run workflow.
+# De app is niet ondertekend; SideStore ondertekent hem op je iPhone met je eigen Apple ID.
+name: iPhone-app TEST (VLC 4 met beeld-in-beeld)
+
+on:
+  push:
+    branches: [vlc4-test]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Onderdelen installeren
+        run: npm install
+
+      - name: Repo-naam in de app (voor de Netflix Top 10 Nederland)
+        run: echo "window.TV_REPO = '${{ github.repository }}'; window.TV_BUILD = '1.${{ github.run_number }}';" > www/build-info.js
+
+      - name: iPhone-project maken (met de VLC-speler)
+        run: |
+          npx cap add ios
+          sed -i '' "s/# Add your Pods here/pod 'VLCKit', '4.0.0a26'/" ios/App/Podfile
+          # Chromecast (Google Cast SDK) heeft minstens iOS 14 nodig
+          perl -0pi -e "s/(pod 'VLCKit'[^\n]*)/\$1\n  pod 'google-cast-sdk', '~> 4.8'/" ios/App/Podfile
+          sed -i '' "s/platform :ios, '13.0'/platform :ios, '15.0'/" ios/App/Podfile
+          sed -i '' 's/IPHONEOS_DEPLOYMENT_TARGET = 13.0;/IPHONEOS_DEPLOYMENT_TARGET = 15.0;/g' ios/App/App.xcodeproj/project.pbxproj
+          grep -n "VLCKit\|google-cast\|platform :ios" ios/App/Podfile
+          npx cap sync ios
+
+      - name: Eigen hoofdscherm en VLC-speler (thuisbalk verbergen, .mkv afspelen)
+        run: |
+          cp resources/MainViewController.swift resources/VLCPlayer.swift ios/App/App/
+          ruby -e "require 'xcodeproj'; p = Xcodeproj::Project.open('ios/App/App.xcodeproj'); t = p.targets.find { |x| x.name == 'App' }; g = p.main_group.find_subpath('App', false); refs = ['MainViewController.swift', 'VLCPlayer.swift'].map { |n| g.new_reference(n) }; t.add_file_references(refs); p.save"
+          sed -i '' 's/customClass="CAPBridgeViewController" customModule="Capacitor"/customClass="MainViewController" customModule="App" customModuleProvider="target"/' ios/App/App/Base.lproj/Main.storyboard
+          grep -o 'customClass="[A-Za-z]*"' ios/App/App/Base.lproj/Main.storyboard
+
+      - name: Instellingen (http-streams, geluid op de achtergrond, VLC, icoon)
+        run: |
+          PL=ios/App/App/Info.plist
+          # Alleen NSAllowsArbitraryLoads: staan ...ForMedia of ...InWebContent er ook in, dan negeert iOS deze sleutel
+          # en worden http-verbindingen naar de aanbieder geblokkeerd ("Server niet bereikbaar")
+          /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" $PL || true
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" $PL
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" $PL
+          /usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity" $PL
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" $PL || true
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" $PL || true
+          /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes array" $PL || true
+          /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes:0 string vlc-x-callback" $PL || true
+          # Chromecast: tv's in je wifi mogen gezocht worden
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices array" $PL || true
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:0 string _googlecast._tcp" $PL || true
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:1 string _CC1AD845._googlecast._tcp" $PL || true
+          /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string \"TV zoekt je Chromecast of tv in je wifi om beeld naar je tv te sturen.\"" $PL || true
+          /usr/libexec/PlistBuddy -c "Print :NSLocalNetworkUsageDescription" $PL || true
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName TV" $PL || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string TV" $PL
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.65.${{ github.run_number }}" $PL || true
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 650${{ github.run_number }}" $PL || true
+          ICON=ios/App/App/Assets.xcassets/AppIcon.appiconset
+          rm -f $ICON/*
+          cp resources/icon-1024.png $ICON/icon-1024.png
+          cat > $ICON/Contents.json <<'EOF'
+          {"images":[{"filename":"icon-1024.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}
+          EOF
+
+      - name: Bouwen
+        run: |
+          cd ios/App
+          xcodebuild -workspace App.xcworkspace -scheme App -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/App.xcarchive" archive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" > "$RUNNER_TEMP/build.log" 2>&1 || { grep -E "error:|failed" "$RUNNER_TEMP/build.log" | head -n 80; exit 1; }
+          grep -E "\*\* ARCHIVE" "$RUNNER_TEMP/build.log"
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -R "$RUNNER_TEMP/App.xcarchive/Products/Applications/App.app" "$RUNNER_TEMP/Payload/"
+          cd "$RUNNER_TEMP" && zip -qr TV.ipa Payload
+          ls -lh "$RUNNER_TEMP/TV.ipa"
+
+      - name: Bewaren als download
+        uses: actions/upload-artifact@v4
+        with:
+          name: TV-test-VLC4
+          path: ${{ runner.temp }}/TV.ipa
+
+      - name: Klaarzetten bij Releases (vaste downloadlink)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: vlc4-test-${{ github.run_number }}
+          name: TEST VLC 4 (${{ github.run_number }})
+          body: Testversie met VLC 4 en beeld-in-beeld. Niet de gewone app.
+          files: ${{ runner.temp }}/TV.ipa
+          make_latest: false
+          prerelease: true
