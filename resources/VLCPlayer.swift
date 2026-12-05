@@ -8,11 +8,11 @@ import VLCKit
 // ---- VLC 4: de oude manier van sporen kiezen (nummers) nagebootst met de nieuwe sporenlijst ----
 // Elk spoor krijgt een vast nummer op basis van zijn id, zodat een later toegevoegde ondertitel de rest niet verschuift.
 private var vlcIds: [String: Int32] = [:]
-private func vlcId(_ t: VLCMediaPlayerTrack) -> Int32 {
+private func vlcId(_ t: VLCMediaPlayer.Track) -> Int32 {
     if let i = vlcIds[t.trackId] { return i }
     let i = Int32(vlcIds.count); vlcIds[t.trackId] = i; return i
 }
-private func vlcLabel(_ t: VLCMediaPlayerTrack) -> String { "\(t.trackName) [\(t.language ?? "")]" }
+private func vlcLabel(_ t: VLCMediaPlayer.Track) -> String { "\(t.trackName) [\(t.language ?? "")]" }
 extension VLCMediaPlayer {
     var videoSubTitlesIndexes: [NSNumber] { [NSNumber(value: -1)] + textTracks.map { NSNumber(value: vlcId($0)) } }
     var videoSubTitlesNames: [String] { ["Disable"] + textTracks.map(vlcLabel) }
