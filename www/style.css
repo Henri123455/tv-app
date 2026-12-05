@@ -1242,3 +1242,30 @@ input, textarea, [contenteditable], code { -webkit-user-select: text; user-selec
 @media (max-width: 760px) { .conn-pop { position: fixed; left: 14px; top: calc(max(14px, env(safe-area-inset-top)) + 40px); } }
 [data-theme="light"] .conn-pop { background: rgba(255,255,255,.97); box-shadow: 0 0 0 .5px rgba(0,0,0,.08), 0 18px 50px rgba(0,0,0,.15); }
 [data-theme="light"] .conn-pop section { background: rgba(0,0,0,.04); }
+
+/* Sneltoetsen-overzicht in de speler (toets ?) */
+.keys-pop { position: absolute; z-index: 8; left: 50%; top: 50%; transform: translate(-50%,-50%); min-width: 340px; padding: 18px 22px; border-radius: 18px;
+  background: rgba(28,28,30,.88); box-shadow: inset 0 0 0 1px rgba(255,255,255,.14), 0 30px 80px rgba(0,0,0,.6); color: #fff; animation: pop .2s var(--ease); }
+.keys-pop h4 { margin: 0 0 10px; font-size: 16px; }
+.keys-pop ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 7px; }
+.keys-pop li { display: flex; justify-content: space-between; gap: 24px; font-size: 14px; }
+.keys-pop kbd { font: 600 13px/1 inherit; padding: 4px 8px; border-radius: 6px; background: rgba(255,255,255,.14); white-space: nowrap; }
+.keys-pop span { opacity: .8; }
+
+/* Dubbelklik links/rechts: teken aan die kant */
+.p-flash.at-l { left: 14%; } .p-flash.at-r { right: 14%; }
+/* Alleen geluid (live) */
+.player:not(.live) #pAudio { display: none; }
+#pAudio.on { background: #fff; color: #000; }
+.player.audio-only video { opacity: 0; }
+.audio-cover { position: absolute; inset: 0; z-index: 0; display: grid; place-content: center; justify-items: center; gap: 14px; text-align: center; pointer-events: none;
+  background: radial-gradient(circle at 50% 40%, #26262b, #000 70%); }
+.audio-cover img { width: 150px; height: 100px; object-fit: contain; filter: drop-shadow(0 10px 30px rgba(0,0,0,.6)); }
+.audio-cover b { font-size: 26px; }
+.audio-cover span { opacity: .65; font-size: 14px; }
+.ac-bars { display: flex; gap: 5px; align-items: flex-end; height: 34px; }
+.ac-bars i { width: 6px; height: 100%; border-radius: 3px; background: #fff; transform-origin: bottom; animation: acb 1s ease-in-out infinite; }
+.ac-bars i:nth-child(2) { animation-delay: -.3s; } .ac-bars i:nth-child(3) { animation-delay: -.6s; } .ac-bars i:nth-child(4) { animation-delay: -.15s; } .ac-bars i:nth-child(5) { animation-delay: -.45s; }
+@keyframes acb { 0%, 100% { transform: scaleY(.25); } 50% { transform: scaleY(1); } }
+.player.audio-only.idle .p-ui { opacity: 1; cursor: default; }
+@media (prefers-reduced-motion: reduce) { .ac-bars i { animation: none; transform: scaleY(.6); } }

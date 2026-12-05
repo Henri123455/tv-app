@@ -989,7 +989,7 @@ function applyLevels() {
   const L = c => Math.min(3, learned.levels[c] || 0), at = (c, arr) => arr[L(c)];
   Object.assign(T, {
     brakeHits: at('weigeringen', [3, 2, 2, 1]), brakeMin: at('weigeringen', [3, 5, 8, 12]),
-    apiGap: at('vragen', [700, 1000, 1500, 2000]), bgPerMin: at('vragen', [30, 20, 12, 8]),
+    apiGap: at('vragen', [700, 1000, 1500, 2000]), bgPerMin: at('vragen', [30, 20, 12, 8]), perMin: at('vragen', [24, 18, 14, 10]),
     openGap: Math.max(at('zappen', [1200, 2000, 3000, 4000]), at('schermen', [1200, 1500, 2000, 3000])),
     openPerMin: at('zappen', [20, 12, 8, 6]),
     holdLive: at('schermen', [1000, 2000, 3000, 4000]), holdFilm: at('schermen', [20000, 40000, 60000, 90000]),
@@ -1095,7 +1095,7 @@ const isReject = st => st === 401 || st === 403 || st === 429 || st === 509 || s
 // (een film openen, de gids in de speler) gaat altijd voor.
 // Drie rijen: "nu" (wat jij aantikt: film/serie openen, gids in de speler, schermen) gaat altijd eerst,
 // dan gewone lijsten, dan achtergrondwerk.
-const apiQ = { now: [], fg: [], bg: [], last: 0, bgTimes: [], timer: null };
+const apiQ = { now: [], fg: [], bg: [], last: 0, bgTimes: [], allTimes: [], timer: null };
 function apiGate(bg) {
   return new Promise((res, rej) => {
     if (braked()) return rej(brakeErr());
@@ -1110,15 +1110,24 @@ function pumpApi() {
   if (apiQ.timer) return;
   const now = Date.now();
   apiQ.bgTimes = apiQ.bgTimes.filter(t => now - t < 60000);
-  const canBg = apiQ.bgTimes.length < T.bgPerMin;
-  if (!apiQ.now.length && !apiQ.fg.length && !(canBg && apiQ.bg.length)) {
-    if (apiQ.bg.length) apiQ.timer = setTimeout(() => { apiQ.timer = null; pumpApi(); }, 60000 - (now - apiQ.bgTimes[0]) + 10);
+  // Gemeten 2026-12-05: bij het opstarten zonder bewaarde lijsten gingen er 38 vragen in een minuut uit en blokkeerde
+  // de aanbieder je adres. Nu in totaal hooguit T.perMin per minuut; wat jij aantikt ("nu") gaat altijd voor.
+  apiQ.allTimes = apiQ.allTimes.filter(t => now - t < 60000);
+  const canAll = apiQ.allTimes.length < T.perMin;
+  const canBg = canAll && apiQ.bgTimes.length < T.bgPerMin;
+  if (!apiQ.now.length && !(canAll && apiQ.fg.length) && !(canBg && apiQ.bg.length)) {
+    if (apiQ.bg.length || apiQ.fg.length) {
+      const oldest = !canAll ? apiQ.allTimes[0] : apiQ.bgTimes[0];
+      apiQ.timer = setTimeout(() => { apiQ.timer = null; pumpApi(); }, Math.max(50, 60000 - (now - oldest) + 10));
+    }
     return;
   }
   const wait = Math.max(0, apiQ.last + T.apiGap - now);
   apiQ.timer = setTimeout(() => {
     apiQ.timer = null; apiQ.last = Date.now();
-    const next = apiQ.now.shift() || apiQ.fg.shift() || (apiQ.bgTimes.push(Date.now()), apiQ.bg.shift());
+    const t = Date.now(), all = apiQ.allTimes.filter(x => t - x < 60000).length < T.perMin;
+    const next = apiQ.now.shift() || (all && apiQ.fg.shift()) || (all && apiQ.bg.length && apiQ.bgTimes.filter(x => t - x < 60000).length < T.bgPerMin ? (apiQ.bgTimes.push(t), apiQ.bg.shift()) : null);
+    if (next) apiQ.allTimes.push(t);
     if (braked()) next?.rej(brakeErr()); else next?.res();
     pumpApi();
   }, wait);
@@ -1452,10 +1461,11 @@ async function route(url, init) {
   if (p === '/api/refresh' && method === 'POST') {
     // Alleen de lijsten en de gids opnieuw; info/posters blijven (alles opnieuw = honderden vragen = blokkade)
     const LIST = /(^||)(cat:|l6:|epg:)/;
-    for (const k of [...cache.keys()]) if (LIST.test(k)) cache.delete(k);
+    // Bewaarde lijsten NIET weggooien (gaf op de pc een lege app toen de aanbieder niet antwoordde, 2026-12-05):
+    // alleen als verouderd markeren, dan worden ze op een rustig moment opnieuw gehaald.
+    if (braked()) return { ok: false, error: 'Even pauze bij de aanbieder, probeer het later' };
+    for (const [k, h] of cache) if (LIST.test(k)) { h.t = 0; h.queued = false; h.busy = false; }
     stable.clear(); searchCache.clear();
-    for (const t of ['vod', 'series']) { delete fullReady[t]; delete fullLoading[t]; }
-    await idb.clearWhere(k => LIST.test(k));
     await route('/api/home?type=live', {});
     warmUp();
     return { ok: true };
