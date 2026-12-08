@@ -2112,9 +2112,12 @@ function toggleFull() {
 }
 // Klikken in beeld (pc), zoals YouTube: 1 klik = pauze, dubbelklik links/rechts = 10 s terug/vooruit
 // (blijf klikken = telkens 10 s verder), dubbelklik in het midden = volledig scherm
-let clickT = 0;
+let clickT = 0, lastPtr = 'mouse';
+// Alleen echte muisklikken: een tik op een touchscreen (telefoon, tablet) opent de bediening en pauzeert NIET
+addEventListener('pointerdown', e => { lastPtr = e.pointerType || 'mouse'; }, { capture: true, passive: true });
+addEventListener('touchstart', () => { lastPtr = 'touch'; }, { capture: true, passive: true });
 playerEl.addEventListener('click', e => {
-  if (!matchMedia('(hover: hover)').matches || e.target.closest('button, a, input, .p-top, .p-bottom, .p-side, .p-msg, .next-up, .skip-btn, .keys-pop, .audio-cover')) return;
+  if (IS_APP || lastPtr !== 'mouse' || (e.pointerType && e.pointerType !== 'mouse') || !matchMedia('(hover: hover)').matches || e.target.closest('button, a, input, .p-top, .p-bottom, .p-side, .p-msg, .next-up, .skip-btn, .keys-pop, .audio-cover')) return;
   const r = playerEl.getBoundingClientRect(), x = (e.clientX - r.left) / r.width;
   const side = P.live ? 0 : x < 0.3 ? -1 : x > 0.7 ? 1 : 0;
   if (side) {
