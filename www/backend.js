@@ -1111,7 +1111,7 @@ function apiGate(bg, tag) {
     const q = bg === 'now' ? apiQ.now : bg ? apiQ.bg : apiQ.fg;
     q.push({ res, rej, tag });
     // Wacht de rij op een lange pauze (minuutgrens) en komt er iets wat jij aantikt? Niet laten wachten.
-    if (bg === 'now' && apiQ.timer && apiQ.long) { clearTimeout(apiQ.timer); apiQ.timer = null; }
+    if (bg !== true && bg !== 1 && apiQ.timer && apiQ.long) { clearTimeout(apiQ.timer); apiQ.timer = null; }
     // Te veel achtergrondwerk in de rij (snel scrollen)? De oudste vragen laten vallen: die kaarten zijn al uit beeld
     while (apiQ.bg.length > 40) apiQ.bg.shift().rej(new Error('te druk'));
     pumpApi();
@@ -1137,7 +1137,7 @@ function pumpApi() {
   // de aanbieder je adres. Nu in totaal hooguit T.perMin per minuut; wat jij aantikt ("nu") gaat altijd voor.
   apiQ.allTimes = apiQ.allTimes.filter(t => now - t < 60000);
   const canAll = apiQ.allTimes.length < T.perMin;
-  const canBg = canAll && apiQ.bgTimes.length < T.bgPerMin;
+  const canBg = apiQ.allTimes.length < T.perMin - 6 && apiQ.bgTimes.length < T.bgPerMin;
   if (!apiQ.now.length && !(canAll && apiQ.fg.length) && !(canBg && apiQ.bg.length)) {
     if (apiQ.bg.length || apiQ.fg.length) {
       const oldest = !canAll ? apiQ.allTimes[0] : apiQ.bgTimes[0];
@@ -1150,7 +1150,7 @@ function pumpApi() {
   apiQ.timer = setTimeout(() => {
     apiQ.timer = null; apiQ.last = Date.now();
     const t = Date.now(), all = apiQ.allTimes.filter(x => t - x < 60000).length < T.perMin;
-    const next = apiQ.now.shift() || (all && apiQ.fg.shift()) || (all && apiQ.bg.length && apiQ.bgTimes.filter(x => t - x < 60000).length < T.bgPerMin ? (apiQ.bgTimes.push(t), apiQ.bg.shift()) : null);
+    const next = apiQ.now.shift() || (all && apiQ.fg.shift()) || (apiQ.bg.length && apiQ.allTimes.filter(x => t - x < 60000).length < T.perMin - 6 && apiQ.bgTimes.filter(x => t - x < 60000).length < T.bgPerMin ? (apiQ.bgTimes.push(t), apiQ.bg.shift()) : null);
     if (next) apiQ.allTimes.push(t);
     if (braked()) next?.rej(brakeErr()); else next?.res();
     pumpApi();
@@ -1167,7 +1167,7 @@ async function connGate() {
   const wait = Math.max(0, gate.last + T.openGap - now);
   gate.last = now + wait; gate.times.push(now + wait);
   if (wait) await new Promise(r => setTimeout(r, wait));
-  await apiGate(false); // ook meetellen in de algemene rem
+  await apiGate('now'); // telt mee in de algemene rem, maar gaat voor (jij wacht erop)
 }
 // Welk account nu? Primair als daar niemand op kijkt; kijkt daar iemand, dan het account waar niemand op kijkt;
 // anders het account met de meeste plek. Verlopen accounts en accounts die net "vol" zeiden worden overgeslagen.
@@ -1601,8 +1601,9 @@ async function route(url, init) {
   // (ook als hij al als achtergrondwerk in de rij stond, bijv. voor een jaartal of poster).
   if (p === '/api/vodinfo' || p === '/api/seriesinfo') {
     const vod = p === '/api/vodinfo', k = (vod ? 'vi:' : 'si:') + q.id;
-    const pr = cached(k, () => api({ action: vod ? 'get_vod_info' : 'get_series_info', [vod ? 'vod_id' : 'series_id']: q.id, _bg: q.pre ? true : 'now', _tag: k }), true, vod ? 7 * 864e5 : 864e5);
-    if (!q.pre) { promoteApi(k); return pr; }
+    const pr = cached(k, () => api({ action: vod ? 'get_vod_info' : 'get_series_info', [vod ? 'vod_id' : 'series_id']: q.id, _bg: q.pre ? true : q.soft ? false : 'now', _tag: k }), true, vod ? 7 * 864e5 : 864e5);
+    if (!q.pre && !q.soft) { promoteApi(k); return pr; }
+    if (q.soft) { pr.catch(() => {}); return (await Promise.race([pr.catch(() => null), new Promise(r => setTimeout(() => r(null), 4000))])) || { pending: 1 }; }
     pr.catch(() => {});
     return (await Promise.race([pr.catch(() => null), new Promise(r => setTimeout(() => r(null), 30))])) || { pending: 1 };
   }

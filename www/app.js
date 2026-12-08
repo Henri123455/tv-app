@@ -106,6 +106,7 @@ const yearIO = new IntersectionObserver(es => es.forEach(e => {
   const id = e.target.dataset.sy;
   if (id && !lastSeason[id]) { yearQueue.add(id); clearTimeout(yearTimer); yearTimer = setTimeout(flushYears, 400); }
 }), { rootMargin: '200px 300px' });
+const yearRetry = new Set();
 async function flushYears() {
   if (yearBusy || !yearQueue.size) return;
   yearBusy = true;
@@ -114,7 +115,7 @@ async function flushYears() {
   try {
     const m = await api(`/api/seriesyears?ids=${ids.join(',')}&names=${encodeURIComponent(JSON.stringify(names))}`);
     rememberYears(m);
-    for (const id of ids) if (!(id in m)) setTimeout(() => { if (document.querySelector(`[data-sy="${CSS.escape(id)}"]`)) { yearQueue.add(id); flushYears(); } }, 20000);
+    for (const id of ids) if (!(id in m) && !yearRetry.has(id) && yearRetry.add(id)) setTimeout(() => { if (document.querySelector(`[data-sy="${CSS.escape(id)}"]`)) { yearQueue.add(id); flushYears(); } }, 20000);
     for (const [id, y] of Object.entries(m)) if (y) $$(`[data-sy="${CSS.escape(id)}"]`).forEach(el => { el.textContent = el.textContent.replace(YEAR_RE, '') + ` (${y})`; el.removeAttribute('data-sy'); });
   } catch {}
   yearBusy = false;
@@ -380,7 +381,7 @@ document.addEventListener('error', e => {
 }, true);
 
 // Ontbrekende of kapotte plaatjes: in groepjes opvragen bij de server (uit de detailinfo van de aanbieder)
-const artCache = new Map(), artTried = new Set(), badArt = new Set(), artQueue = new Map();
+const artCache = new Map(), artTried = new Set(), badArt = new Set(), artQueue = new Map(), artRetry = new Set();
 let artTimer;
 function needArt(type, id) {
   const k = favKey(type, id);
@@ -401,7 +402,7 @@ function flushArt() {
       api(`/api/art?type=${type}&ids=${part.join(',')}&names=${encodeURIComponent(JSON.stringify(names))}`).then(m => {
         for (const [id, url] of Object.entries(m)) if (url && !badArt.has(url)) applyArt(type, id, url);
         // Nog niet binnen (server haalt het op de achtergrond op): over 20 s nog eens vragen
-        for (const id of part) if (!(id in m)) setTimeout(() => { artTried.delete(favKey(type, id)); needArt(type, id); }, 20000);
+        for (const id of part) if (!(id in m) && !artRetry.has(favKey(type, id))) { artRetry.add(favKey(type, id)); setTimeout(() => { artTried.delete(favKey(type, id)); needArt(type, id); }, 30000); }
       }).catch(() => {});
     }
   }
@@ -425,7 +426,7 @@ function getInfo(type, id, pre = false) {
   const k = type + ':' + id, url = `/api/${type === 'vod' ? 'vodinfo' : 'seriesinfo'}?id=${id}`;
   const e = infoCache.get(k);
   if (e && !(e.pre && !e.done && !pre)) return e.p;
-  const p = api(url + (pre ? '&pre=1' : '')).then(v => { if (v && v.pending) { if (infoCache.get(k)?.p === p) infoCache.delete(k); } return v; })
+  const p = api(url + (pre === 'soft' ? '&soft=1' : pre ? '&pre=1' : '')).then(v => { if (v && v.pending) { if (infoCache.get(k)?.p === p) infoCache.delete(k); } return v; })
     .catch(err => { if (infoCache.get(k)?.p === p) infoCache.delete(k); throw err; });
   const n = { p, pre, done: false };
   p.then(() => { n.done = true; }, () => {});
@@ -853,7 +854,9 @@ async function heroPicks(type, nl) {
   if (type === 'vod') {
     const l = await cachedApi('/api/latest');
     const pool = [...l.filter(x => x.r >= 6), ...l].filter((x, i, a) => a.indexOf(x) === i).slice(0, 10);
-    const infos = await Promise.all(pool.map(x => getInfo('vod', x.id).catch(() => ({}))));
+    const infos = await Promise.all(pool.map(x => getInfo('vod', x.id, 'soft').catch(() => ({}))));
+    // Nog niet alles binnen? Dan deze keuze niet 6 uur bewaren (volgende keer opnieuw)
+    if (infos.some(f => f && f.pending)) heroPicks.partial = true;
     const bgs = await Promise.all(infos.map((f, n) => f.info && metaMatches(pool[n].n, f.info) ? firstLandscape(f.info.backdrop_path || [], 900) : null));
     const all = pool.map((it, n) => ({ it, text: (infos[n].info && metaMatches(it.n, infos[n].info) && (infos[n].info.plot || infos[n].info.description)) || '', bg: bgs[n] }));
     return [...all.filter(s => s.bg), ...all.filter(s => !s.bg && s.it.i)].slice(0, 5);
@@ -869,7 +872,7 @@ async function renderBrowseHero(type, hero, nl) {
     let picks = saved?.picks;
     const stale = !saved || Date.now() - saved.t > 6 * 3600e3;
     if (!picks?.length) picks = await heroPicks(type, nl);
-    if (stale) (picks === saved?.picks ? heroPicks(type, nl) : Promise.resolve(picks)).then(p => p.length && store.set(key, { t: Date.now(), picks: p })).catch(() => {});
+    if (stale) (picks === saved?.picks ? heroPicks(type, nl) : Promise.resolve(picks)).then(p => { if (p.length && !heroPicks.partial) store.set(key, { t: Date.now(), picks: p }); heroPicks.partial = false; }).catch(() => {});
     const slides = picks.map(({ it, text, bg }) => {
       const k = favKey(type, it.id); items.set(k, { ...it, type });
       return {
