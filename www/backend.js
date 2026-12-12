@@ -535,7 +535,7 @@ async function epgNow(ids) {
   let late = true;
   await soon(Promise.all(ids.slice(0, 24).map(async id => {
     try {
-      const j = await cached('epg:' + id, () => api({ action: 'get_short_epg', stream_id: id, limit: 4, _bg: 1 }));
+      const j = await cached('epg:' + id, () => api({ action: 'get_short_epg', stream_id: id, limit: 4, _bg: 1, _tag: 'epg:' + id }));
       const l = (j.epg_listings || []).map(e => ({ t: decodeB64(e.title), s: Number(e.start_timestamp), e: Number(e.stop_timestamp) }));
       const now = Date.now() / 1000, i = l.findIndex(x => x.s <= now && x.e > now);
       if (i >= 0) out[id] = { t: l[i].t, s: l[i].s, e: l[i].e, n: l.slice(i + 1).find(x => x.t && x.t !== l[i].t)?.t || '' };
@@ -1009,6 +1009,12 @@ function applyLevels() {
 function loadLearned() {
   const d = readJSON(LEARN_FILE, null);
   if (d && typeof d === 'object') { learned.levels = d.levels || {}; learned.lessons = d.lessons || []; }
+  // Oude lessen zonder enige aanwijzing (alles 0, "waarschijnlijk iets anders") maakten de app vroeger toch strenger.
+  // Die niveaus terugdraaien: alleen lessen met echte metingen tellen.
+  for (const c of Object.keys(learned.levels)) {
+    const real = learned.lessons.filter(l => (l.causes || []).includes(c) && Object.values(l.m || {}).some(v => v > 1)).length;
+    if (real < learned.levels[c]) { learned.levels[c] = real; if (!real) delete learned.levels[c]; }
+  }
   applyLevels();
 }
 applyLevels();
@@ -1041,7 +1047,13 @@ function learnFromBan(since) {
   const top = Object.keys(score).sort((a, b) => score[b] - score[a])[0];
   // Niets duidelijk te veel van deze app zelf? Dan waarschijnlijk een ander apparaat of andere app op hetzelfde
   // account (die gooien elkaar eruit): dat valt onder schermen.
-  if (!causes.length) causes = [score[top] >= 0.3 ? top : 'schermen'];
+  // Niets duidelijk te veel van deze app zelf? Dan lag het aan iets anders (ander apparaat, storing bij de aanbieder):
+  // noteren, maar de app NIET strenger maken (dat maakte starten en kijken alleen maar trager, 2026-12-08)
+  if (!causes.length && score[top] >= 0.3) causes = [top];
+  if (!causes.length) {
+    learned.lessons.unshift({ t: since, causes: [], m, text: 'Geen duidelijke oorzaak in deze app (waarschijnlijk een ander apparaat of een storing bij de aanbieder).', fix: 'Niets veranderd.' });
+    learned.lessons = learned.lessons.slice(0, 20); writeJSON(LEARN_FILE, learned); return;
+  }
   for (const c of causes) learned.levels[c] = Math.min(3, (learned.levels[c] || 0) + 1);
   const atMax = causes.filter(c => learned.levels[c] >= 3);
   learned.lessons.unshift({ t: since, causes, m,
@@ -1615,7 +1627,9 @@ async function route(url, init) {
   if (p === '/api/epgnow') return epgNow(String(q.ids || '').split(',').filter(x => /^\d+$/.test(x)));
   if (p === '/api/extra') return titleExtra(q.type === 'series' ? 'series' : 'vod', q.name || '').catch(() => ({ imdb: 0, similar: [] }));
   if (p === '/api/epg') {
-    const j = await cached('epg:' + q.id, () => api({ action: 'get_short_epg', stream_id: q.id, limit: 3, _bg: 'now' }), false, 5 * 60e3);
+    const pe = cached('epg:' + q.id, () => api({ action: 'get_short_epg', stream_id: q.id, limit: 3, _bg: 'now', _tag: 'epg:' + q.id }), false, 5 * 60e3);
+    promoteApi('epg:' + q.id); pe.catch(() => {});
+    const j = (await Promise.race([pe.catch(() => null), new Promise(r => setTimeout(() => r(null), 5000))])) || {};
     return (j.epg_listings || []).map(e => ({ t: decodeB64(e.title), d: decodeB64(e.description), s: Number(e.start_timestamp), e: Number(e.stop_timestamp) }));
   }
   throw new HttpError(404, 'Onbekend: ' + p);

@@ -1537,6 +1537,12 @@ function setLoading(on) { playerEl.classList.toggle('loading', on); }
 function showMsg(title, text, buttons = '') { const m = $('#pMsg'); m.innerHTML = `<h3>${esc(title)}</h3><p>${text}</p>${buttons}`; m.hidden = false; setLoading(false); }
 function hideMsg() { $('#pMsg').hidden = true; }
 
+// Video via een eigen adres laden (pc: localhost <-> 127.0.0.1). Chrome geeft elk adres maar 6 verbindingen;
+// zo kunnen wachtende app-vragen (gids, posters, info) de film of zender nooit meer laten vastlopen (2026-12-12).
+function mediaURL(src) {
+  const h = location.hostname, alt = h === 'localhost' ? '127.0.0.1' : h === '127.0.0.1' ? 'localhost' : '';
+  return alt && /^\/play\//.test(src) ? `${location.protocol}//${alt}:${location.port}${src}` : src;
+}
 async function attach(src, { forceNative = false } = {}) {
   if (playerEl.hidden) return; // speler al gesloten
   destroyEngines();
@@ -1571,10 +1577,10 @@ async function attach(src, { forceNative = false } = {}) {
       if (d.type === Hls.ErrorTypes.NETWORK_ERROR && P.tries++ < 1) { setTimeout(() => hls.startLoad(), 800); return; }
       fallback();
     });
-    hls.loadSource(src);
+    hls.loadSource(mediaURL(src));
     hls.attachMedia(video);
   } else {
-    video.src = src;
+    video.src = mediaURL(src);
     video.play().catch(() => playerEl.classList.add('paused'));
   }
   if (!P.live) refreshExt();
@@ -2347,7 +2353,7 @@ $('#pCast').onclick = async () => {
   if (video.remote && video.remote.state !== 'connected') {
     if (P.hls && video.canPlayType('application/vnd.apple.mpegurl')) {
       const src = P.live && S.session?.ffmpeg ? `/play/fmp4/c/${P.stream}/index.m3u8` : P.src;
-      P.hls.destroy(); P.hls = null; P.src = src; video.src = src; video.play().catch(() => {});
+      P.hls.destroy(); P.hls = null; P.src = src; video.src = mediaURL(src); video.play().catch(() => {});
     }
     if (!P.hls && !P.ts && !P.remux) { video.remote.prompt().catch(() => castHelp()); return; }
   }
