@@ -368,23 +368,26 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private var casting = false
     private let airplay = AVRoutePickerView()
     private let airplayButton = UIButton(type: .system)
-    // Live zo live mogelijk: eerst een kleine voorraad (1,5 s). Hapert het beeld, dan pas meer voorraad (3 s, dan 5 s);
-    // na 10 minuten zonder haperen gaat de volgende zender weer een stapje terug. (Henri, 2026-12-13)
-    static let liveSteps = [1500, 3000, 5000]
-    // Onthouden (ook na afsluiten): hapert het bij jou vaak, dan start live meteen met de juiste voorraad
-    static var liveLevel = UserDefaults.standard.integer(forKey: "tvLiveLevel") {
-        didSet { UserDefaults.standard.set(liveLevel, forKey: "tvLiveLevel") }
-    }
-    static var liveSmoothSince = Date()
-    private static var lastBoost = Date.distantPast
-    private static var stalls: [Date] = [] // recente haperingen (een enkele zegt niets)
-    static var liveCaching: Int { liveSteps[min(liveLevel, liveSteps.count - 1)] }
+    // Live zo live mogelijk zonder haperen (Henri, 2026-12-13): elke zender begint veilig met ~6 s voorraad.
+    // Loopt het stabiel, dan schuift hij ongemerkt dichter naar live (4% sneller afspelen, tot ~2 s); wordt het krap
+    // (beeld stond even stil), dan gaat de ondergrens omhoog en speelt hij ongemerkt iets langzamer tot er weer genoeg
+    // voorraad is. Die ondergrens geldt de rest van die zender: wat te kort bleek, probeert hij niet nog eens.
+    static let liveCaching = 6000
     private var stallTimer: Timer?
     private var stallLastT: Int32 = -1
     private var stallSecs = 0
-    private var stallPlayed = 0 // seconden dat het beeld echt liep sinds starten/wisselen
+    private var stallPlayed = 0
+    // Voorraad schatten: begonnen met liveCaching; elke seconde die sneller dan echt is afgespeeld gaat ervan af,
+    // elke seconde stilstand komt erbij
+    private var lcWall0 = Date(), lcMedia0: Int32 = 0, lcStarted = false
+    private var lcGoal = 6.0, lcFloor = 2.0, lcChanged = Date(), lcRate: Float = 1
+    private func resetLiveCtl() {
+        lcStarted = false; lcGoal = Double(Self.liveCaching) / 1000; lcFloor = 2; lcChanged = Date()
+        if lcRate != 1 { lcRate = 1; player.rate = 1 }
+    }
     private func watchStalls() {
         guard live else { return }
+        resetLiveCtl()
         stallTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] t in
             guard let self = self, !self.finished else { t.invalidate(); return }
             self.stallTick()
@@ -392,35 +395,24 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     }
     private func stallTick() {
         // Alleen tijdens gewoon live kijken: niet net gestart/gewisseld, niet zelf gepauzeerd, niet op de tv
-        guard everPlayed, !casting, pausedAt == nil, Date() > ignoreStopUntil.addingTimeInterval(3) else { stallSecs = 0; stallLastT = -1; stallPlayed = 0; return }
-        let now = player.time.intValue
-        if now != stallLastT { stallLastT = now; stallSecs = 0; stallPlayed += 1 } else { stallSecs += 1 }
-        // De eerste seconden na het starten springt/staat de tijd van een zender vaak even: dat is opstarten, geen haperen
-        if stallPlayed < 8 { if stallSecs > 0 { stallSecs = 0 }; return }
-        if stallSecs == 0 {
-            if Self.liveLevel > 0, Date().timeIntervalSince(Self.liveSmoothSince) > 600 { Self.liveLevel -= 1; Self.liveSmoothSince = Date() }
+        guard everPlayed, !casting, pausedAt == nil, Date() > ignoreStopUntil.addingTimeInterval(3) else {
+            stallSecs = 0; stallLastT = -1; stallPlayed = 0
+            if lcStarted { resetLiveCtl() } // nieuwe zender of opnieuw verbonden: opnieuw beginnen
             return
         }
-        guard stallSecs == 2 else { return }
-        // Beeld staat 2 s stil: meer voorraad en meteen opnieuw verbinden (het haperde toch al)
-        Self.liveSmoothSince = Date()
-        // Eén keer haperen (een enkele stilte van de aanbieder) zegt niets: VLC vult zijn voorraad dan zelf weer aan.
-        // Pas bij een tweede keer binnen 10 minuten meer voorraad. Hooguit eens per minuut opnieuw verbinden.
-        Self.stalls = Self.stalls.filter { Date().timeIntervalSince($0) < 600 } + [Date()]
-        guard Self.stalls.count >= 2 else { return }
-        guard Self.liveLevel < Self.liveSteps.count - 1, Date().timeIntervalSince(Self.lastBoost) > 60, let u = player.media?.url, let media = VLCMedia(url: u) else { return }
-        Self.liveLevel += 1
-        Self.lastBoost = Date()
-        Self.stalls = []
-        showHint("Even meer voorraad, zodat het niet hapert")
-        media.addOption(":network-caching=\(Self.liveCaching)")
-        media.addOption(":adaptive-logic=highest")
-        Self.audioOptions(media)
-        audioChecked = false
-        ignoreStopUntil = Date().addingTimeInterval(3)
-        stallSecs = 0; stallLastT = -1; stallPlayed = 0
-        player.media = media
-        player.play()
+        let now = player.time.intValue
+        if now != stallLastT { stallLastT = now; stallSecs = 0; stallPlayed += 1 } else { stallSecs += 1 }
+        if !lcStarted { lcStarted = true; lcWall0 = Date(); lcMedia0 = now; return }
+        let drift = Double(now - lcMedia0) / 1000 - Date().timeIntervalSince(lcWall0)
+        let buf = Double(Self.liveCaching) / 1000 - drift
+        if stallSecs >= 1 && stallPlayed >= 8 {
+            // Krap geweest: ondergrens omhoog (deze zender niet meer zo kort) en doel erboven
+            if stallSecs == 1 { lcFloor = min(9, max(lcFloor, lcGoal - 1) + 1.5); lcGoal = max(lcGoal, lcFloor + 1); lcChanged = Date() }
+            return
+        }
+        if Date().timeIntervalSince(lcChanged) > 20, lcGoal > lcFloor { lcGoal = max(lcFloor, lcGoal - 0.5); lcChanged = Date() }
+        let r: Float = buf > lcGoal + 0.4 ? 1.04 : buf < lcGoal - 0.4 ? 0.96 : 1
+        if r != lcRate { lcRate = r; player.rate = r }
     }
     // Geluid: Dolby (AC-3/E-AC-3) zonder "nachtstand"-compressie, zodat het voller en levendiger klinkt
     static func audioOptions(_ m: VLCMedia) {
