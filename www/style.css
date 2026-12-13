@@ -1291,7 +1291,7 @@ input, textarea, [contenteditable], code { -webkit-user-select: text; user-selec
   box-shadow: 0 30px 80px rgba(0,0,0,.55); image-rendering: auto; }
 @media (max-width: 760px) {
   /* Lager dan bij films: onder de banner passen twee rijen zenders */
-  .live-hero { height: 46vh; min-height: 360px; max-height: 420px; }
+  .live-hero { height: 51vh; min-height: 400px; max-height: 470px; }
   .live-hero .hero-slide { padding-bottom: 30px; }
   .live-hero .hero-dots { bottom: 14px !important; }
   .live-hero h1 { font-size: 26px; margin: 6px 0 8px; -webkit-line-clamp: 1; line-clamp: 1; }
@@ -1300,5 +1300,5 @@ input, textarea, [contenteditable], code { -webkit-user-select: text; user-selec
   .sport-hero { padding: 0 14px; font-size: 14px; white-space: nowrap; }
   .sport-hero svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; }
   .live-hero p { -webkit-line-clamp: 1; margin-bottom: 14px; font-size: 14px; }
-  .hero-logo { right: 50%; top: max(44px, calc(env(safe-area-inset-top) + 32px)); transform: translateX(50%); width: 54vw; max-width: 250px; max-height: 34%; border-radius: 14px; }
+  .hero-logo { right: 50%; top: max(68px, calc(env(safe-area-inset-top) + 56px)); transform: translateX(50%); width: 62vw; max-width: 290px; max-height: 36%; border-radius: 14px; }
 }
