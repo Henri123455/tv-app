@@ -9,7 +9,7 @@ const NATIVE = !!(window.Capacitor && window.Capacitor.isNativePlatform && windo
 if (!NATIVE && !/[?&]app\b/.test(location.search)) return;
 
 const TTL = 30 * 60 * 1000;
-const LIST_TTL = 3600e3; // elk uur kijken of er nieuwe films/series zijn
+const LIST_TTL = 12 * 3600e3; // twee keer per dag kijken of er nieuwe films/series zijn (vroeger elk uur: dan gingen er steeds ~60 lijsten opnieuw de deur uit)
 const realFetch = window.fetch.bind(window); // in de app: native (geen CORS- of http-blokkade)
 
 // Opslag: kleine dingen in localStorage, grote lijsten in IndexedDB
@@ -50,22 +50,24 @@ function apiURL(params, c = catalogAcc()) {
 
 // Cache: geheugen + IndexedDB; verouderd wordt op de achtergrond ververst (je wacht er nooit op)
 const cache = new Map();
+// Lege film-info ("info": []) geeft de aanbieder soms als het druk is: niet bewaren, na 10 min opnieuw proberen
+const weakInfo = (key, v) => /^vi:/.test(key) && (!v || !v.info || Array.isArray(v.info));
 function cached(key, fn, disk = false, ttl = TTL) {
   const dkey = () => (cfg ? cfg.username : '') + '|' + key;
   const refresh = hit => {
     if (hit.busy) return; hit.busy = true;
-    fn().then(v => { cache.set(key, { t: Date.now(), p: Promise.resolve(v) }); if (disk) idb.set(dkey(), { t: Date.now(), v }); }).catch(() => { hit.busy = false; });
+    fn().then(v => { const w = weakInfo(key, v); cache.set(key, { t: Date.now(), p: Promise.resolve(v), weak: w }); if (disk && !w) idb.set(dkey(), { t: Date.now(), v }); }).catch(() => { hit.busy = false; });
   };
   const hit = cache.get(key);
-  if (hit) { if (Date.now() - hit.t > ttl && !hit.queued) { hit.queued = true; scheduleRefresh(key, () => refresh(hit)); } return hit.p; }
+  if (hit) { if (Date.now() - hit.t > (hit.weak ? 10 * 60e3 : ttl) && !hit.queued) { hit.queued = true; scheduleRefresh(key, () => refresh(hit)); } return hit.p; }
   const entry = { t: Date.now(), p: null };
   entry.p = (async () => {
     if (disk) {
       const d = await idb.get(dkey());
-      if (d) { entry.t = d.t; if (Date.now() - d.t > ttl && !entry.queued) { entry.queued = true; scheduleRefresh(key, () => refresh(entry)); } return d.v; }
+      if (d && !weakInfo(key, d.v)) { entry.t = d.t; if (Date.now() - d.t > ttl && !entry.queued) { entry.queued = true; scheduleRefresh(key, () => refresh(entry)); } return d.v; }
     }
     const v = await fn();
-    if (disk) idb.set(dkey(), { t: Date.now(), v });
+    if (weakInfo(key, v)) entry.weak = true; else if (disk) idb.set(dkey(), { t: Date.now(), v });
     return v;
   })();
   cache.set(key, entry);
@@ -85,19 +87,20 @@ async function api(params) {
   for (let attempt = 0; ; attempt++) {
     // Eerst de rem (rustig aan bij de aanbieder, anders blokkeert hij je adres; _bg = achtergrondwerk, mag wachten),
     // pas daarna een plekje in de rij. Zo staat wat jij aantikt nooit achter achtergrondwerk te wachten.
-    await apiGate(params._bg === 'now' ? 'now' : !!params._bg);
+    await apiGate(params._bg === 'now' ? 'now' : !!params._bg, params._tag);
     try {
       // Wat jij aantikt hoeft niet te wachten op een vrij plekje (grote lijsten kunnen die lang bezet houden)
-      const run = params._bg === 'now' ? (fn => fn()) : limited;
+      const run = params._bg === 'now' || params._tag ? (fn => fn()) : limited;
       return await run(async () => {
-        const r = await realFetch(apiURL(params), { signal: AbortSignal.timeout(!params.category_id && /streams$|^get_series$/.test(params.action || '') ? 120000 : 30000) });
+        const r = await realFetch(apiURL(params), { signal: AbortSignal.timeout(!params.category_id && /streams$|^get_series$/.test(params.action || '') ? 120000 : params._bg === 'now' ? 10000 : 30000) });
         noteHealth(true);
         if (!r.ok) throw new Error('API ' + r.status);
         return r.json();
       });
     } catch (e) {
       if (e?.name === 'TypeError' || /fetch failed|timeout|abort/i.test(String(e?.message || e))) noteHealth(false);
-      if (attempt >= 1) throw e;
+      // Wat jij aantikt: geen antwoord = niet nog eens proberen (anders sta je een minuut naar een laadscherm te kijken)
+      if (attempt >= 1 || (params._bg === 'now' && /timeout|abort|fetch failed/i.test(String(e?.message || e?.name || e)))) throw e;
       await new Promise(r => setTimeout(r, 3000));
     }
   }

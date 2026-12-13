@@ -52,6 +52,7 @@ const put = (url, body) => api(url, { method: 'PUT', headers: { 'Content-Type': 
 let toastTimer;
 function toast(msg) {
   const t = $('#toast'); t.textContent = msg; t.hidden = false;
+  const host = document.fullscreenElement || document.body; if (t.parentNode !== host) host.appendChild(t); // ook zichtbaar bij volledig scherm
   clearTimeout(toastTimer); toastTimer = setTimeout(() => t.hidden = true, 2200);
 }
 
@@ -60,7 +61,7 @@ const loadScript = src => new Promise((res, rej) => { const s = document.createE
 let enginesP = null;
 const engines = () => enginesP ||= Promise.all([
   loadScript('https://cdn.jsdelivr.net/npm/hls.js@1.6.13/dist/hls.min.js'),
-  loadScript('https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.min.js'),
+  loadScript('https://cdn.jsdelivr.net/npm/mpegts.js@1.8.2/dist/mpegts.min.js'),
 ]).catch(e => { enginesP = null; throw e; });
 
 // ================= Namen netjes maken =================
@@ -105,6 +106,7 @@ const yearIO = new IntersectionObserver(es => es.forEach(e => {
   const id = e.target.dataset.sy;
   if (id && !lastSeason[id]) { yearQueue.add(id); clearTimeout(yearTimer); yearTimer = setTimeout(flushYears, 400); }
 }), { rootMargin: '200px 300px' });
+const yearRetry = new Set();
 async function flushYears() {
   if (yearBusy || !yearQueue.size) return;
   yearBusy = true;
@@ -113,6 +115,7 @@ async function flushYears() {
   try {
     const m = await api(`/api/seriesyears?ids=${ids.join(',')}&names=${encodeURIComponent(JSON.stringify(names))}`);
     rememberYears(m);
+    for (const id of ids) if (!(id in m) && !yearRetry.has(id) && yearRetry.add(id)) setTimeout(() => { if (document.querySelector(`[data-sy="${CSS.escape(id)}"]`)) { yearQueue.add(id); flushYears(); } }, 20000);
     for (const [id, y] of Object.entries(m)) if (y) $$(`[data-sy="${CSS.escape(id)}"]`).forEach(el => { el.textContent = el.textContent.replace(YEAR_RE, '') + ` (${y})`; el.removeAttribute('data-sy'); });
   } catch {}
   yearBusy = false;
@@ -192,7 +195,9 @@ async function choose(p) {
   for (const el of Object.values(S.pages)) el.remove();
   S.pages = {};
   startApp();
-  const [f, h] = await Promise.all([api('/api/me/favs').catch(() => null), api('/api/me/history').catch(() => null)]);
+  const [f, h, weg] = await Promise.all([api('/api/me/favs').catch(() => null), api('/api/me/history').catch(() => null), api('/api/gone').catch(() => [])]);
+  // Titels die de aanbieder zeker heeft weggehaald (pc controleert dat): ook uit wat op dit apparaat bewaard staat
+  if (Array.isArray(weg) && weg.length) { const w = new Set(weg); S.hist = S.hist.filter(x => !w.has(x.k)); S.favs = S.favs.filter(x => !w.has(x.k)); }
   // Samenvoegen in plaats van overschrijven: per titel telt de nieuwste plek (pc of telefoon), zo gaat er nooit iets verloren
   const merged = h ? mergeHist(S.hist, h) : null;
   const changed = (f && JSON.stringify(f) !== JSON.stringify(S.favs)) || (merged && JSON.stringify(merged) !== JSON.stringify(S.hist));
@@ -253,6 +258,8 @@ function flushHist() {
 addEventListener('pagehide', () => { saveProgress(); flushHist(); if (connPlaying && !P.casting) stopStreams(); });
 // Terug in de app na een tijdje (of elk halfuur open): kijken of er nieuwe films/series zijn
 let lastFresh = Date.now();
+// Telefoon: bij de eerste start komen de film-/seriecategorieën rustig binnen; als alles er is de rijen bijwerken
+window.addEventListener('tv:lists', () => { for (const t of ['vod', 'series']) S.pages?.[t]?._refresh?.(); });
 const freshen = () => { if (Date.now() - lastFresh < 20 * 60e3) return; lastFresh = Date.now(); for (const el of Object.values(S.pages)) el._refresh?.(); checkNews(); };
 document.addEventListener('visibilitychange', () => { if (document.hidden) { saveProgress(); flushHist(); } else freshen(); });
 setInterval(() => { if (!document.hidden && playerEl.hidden) freshen(); }, 5 * 60e3);
@@ -292,7 +299,8 @@ const TMDB = /^https?:\/\/(?:www\.themoviedb\.org|image\.tmdb\.org)\/t\/p\/[^/]+
 const sized = (url, w = 'w342') => TMDB.test(url || '') ? url.replace(TMDB, `https://image.tmdb.org/t/p/${w}/`) : url;
 function cardHTML(type, x, opt = {}) {
   const k = favKey(type, x.id);
-  const img = x.i || artCache.get(k) || '';
+  // Lege plaatjes van de aanbieder (bijv. leeg.png) tellen niet als logo: dan de letters van de zender
+  const img = (x.i && !/\/(leeg|empty|blank|no[-_]?(logo|image))\.(png|jpe?g|gif|webp)$/i.test(x.i) ? x.i : '') || artCache.get(k) || '';
   items.set(k, { ...x, i: img, type });
   const live = type === 'live';
   if (!img && !live) needArt(type, x.id);
@@ -330,7 +338,7 @@ async function flushNow() {
   if (!ids.length) return;
   try {
     const r = await api('/api/epgnow?ids=' + ids.join(','));
-    for (const id of ids) nowCache.set(id, { d: r[id] || null, at: Date.now() });
+    for (const id of ids) if (id in r || !r._late) nowCache.set(id, { d: r[id] || null, at: Date.now() });
     for (const card of nowSeen) if (ids.includes(card.dataset.k.split(':')[1])) drawNow(card);
   } catch {}
   if (nowQueue.size) flushNow();
@@ -376,7 +384,7 @@ document.addEventListener('error', e => {
 }, true);
 
 // Ontbrekende of kapotte plaatjes: in groepjes opvragen bij de server (uit de detailinfo van de aanbieder)
-const artCache = new Map(), artTried = new Set(), badArt = new Set(), artQueue = new Map();
+const artCache = new Map(), artTried = new Set(), badArt = new Set(), artQueue = new Map(), artRetry = new Set();
 let artTimer;
 function needArt(type, id) {
   const k = favKey(type, id);
@@ -396,6 +404,8 @@ function flushArt() {
       const names = Object.fromEntries(part.map(id => [id, items.get(favKey(type, id))?.n || $(`.card[data-k="${CSS.escape(favKey(type, id))}"] .name`)?.textContent || '']));
       api(`/api/art?type=${type}&ids=${part.join(',')}&names=${encodeURIComponent(JSON.stringify(names))}`).then(m => {
         for (const [id, url] of Object.entries(m)) if (url && !badArt.has(url)) applyArt(type, id, url);
+        // Nog niet binnen (server haalt het op de achtergrond op): over 20 s nog eens vragen
+        for (const id of part) if (!(id in m) && !artRetry.has(favKey(type, id))) { artRetry.add(favKey(type, id)); setTimeout(() => { artTried.delete(favKey(type, id)); needArt(type, id); }, 30000); }
       }).catch(() => {});
     }
   }
@@ -413,10 +423,18 @@ function applyArt(type, id, url) {
 
 // Detailinfo alvast ophalen zodra je over een titel gaat of erop tikt: openen voelt direct
 const infoCache = new Map();
-function getInfo(type, id) {
-  const k = type + ':' + id;
-  if (!infoCache.has(k)) infoCache.set(k, api(`/api/${type === 'vod' ? 'vodinfo' : 'seriesinfo'}?id=${id}`).catch(e => { infoCache.delete(k); throw e; }));
-  return infoCache.get(k);
+// pre = alvast (muis erover, banner): telt bij de aanbieder als achtergrondwerk. Echt openen terwijl "alvast" nog
+// wacht: nog een keer vragen zonder pre, dan zet de server hem vooraan.
+function getInfo(type, id, pre = false) {
+  const k = type + ':' + id, url = `/api/${type === 'vod' ? 'vodinfo' : 'seriesinfo'}?id=${id}`;
+  const e = infoCache.get(k);
+  if (e && !(e.pre && !e.done && !pre)) return e.p;
+  const p = api(url + (pre === 'soft' ? '&soft=1' : pre ? '&pre=1' : '')).then(v => { if (v && v.pending) { if (infoCache.get(k)?.p === p) infoCache.delete(k); } return v; })
+    .catch(err => { if (infoCache.get(k)?.p === p) infoCache.delete(k); throw err; });
+  const n = { p, pre, done: false };
+  p.then(() => { n.done = true; }, () => {});
+  infoCache.set(k, n);
+  return p;
 }
 let hoverTimer;
 const prefetchFrom = e => {
@@ -424,7 +442,7 @@ const prefetchFrom = e => {
   const [type, id] = card.dataset.k.split(':');
   if (type === 'live') return;
   clearTimeout(hoverTimer);
-  hoverTimer = setTimeout(() => getInfo(type, id).catch(() => {}), e.type === 'touchstart' ? 0 : 120);
+  hoverTimer = setTimeout(() => getInfo(type, id, true).catch(() => {}), e.type === 'touchstart' ? 0 : 120);
 };
 document.addEventListener('pointerover', prefetchFrom, { passive: true });
 document.addEventListener('touchstart', prefetchFrom, { passive: true });
@@ -814,7 +832,8 @@ async function renderBrowse(type) {
     const showTotal = r => { $('.all-btn small', nlBox).textContent = `${r.total.toLocaleString('nl-NL')} titels · Nederlands eerst, populairste bovenaan`; };
     const savedTotal = store.get('c:/api/all?type=' + type, null);
     if (savedTotal) showTotal(savedTotal);
-    setTimeout(() => api(`/api/all?type=${type}&limit=1`).then(r => { store.set('c:/api/all?type=' + type, { total: r.total }); showTotal(r); }).catch(() => {}), IS_APP ? 8000 : 0);
+    // Telefoon: niet tellen (daarvoor moest de complete lijst van ~50 MB binnenkomen); pas als je Alle films opent
+    if (!IS_APP) api(`/api/all?type=${type}&limit=1`).then(r => { store.set('c:/api/all?type=' + type, { total: r.total }); showTotal(r); }).catch(() => {});
   }
   const other = $('.rows-other', page);
   if (!groups.size) return;
@@ -839,7 +858,9 @@ async function heroPicks(type, nl) {
   if (type === 'vod') {
     const l = await cachedApi('/api/latest');
     const pool = [...l.filter(x => x.r >= 6), ...l].filter((x, i, a) => a.indexOf(x) === i).slice(0, 10);
-    const infos = await Promise.all(pool.map(x => api('/api/vodinfo?id=' + x.id).catch(() => ({}))));
+    const infos = await Promise.all(pool.map(x => getInfo('vod', x.id, 'soft').catch(() => ({}))));
+    // Nog niet alles binnen? Dan deze keuze niet 6 uur bewaren (volgende keer opnieuw)
+    if (infos.some(f => f && f.pending)) heroPicks.partial = true;
     const bgs = await Promise.all(infos.map((f, n) => f.info && metaMatches(pool[n].n, f.info) ? firstLandscape(f.info.backdrop_path || [], 900) : null));
     const all = pool.map((it, n) => ({ it, text: (infos[n].info && metaMatches(it.n, infos[n].info) && (infos[n].info.plot || infos[n].info.description)) || '', bg: bgs[n] }));
     return [...all.filter(s => s.bg), ...all.filter(s => !s.bg && s.it.i)].slice(0, 5);
@@ -855,7 +876,7 @@ async function renderBrowseHero(type, hero, nl) {
     let picks = saved?.picks;
     const stale = !saved || Date.now() - saved.t > 6 * 3600e3;
     if (!picks?.length) picks = await heroPicks(type, nl);
-    if (stale) (picks === saved?.picks ? heroPicks(type, nl) : Promise.resolve(picks)).then(p => p.length && store.set(key, { t: Date.now(), picks: p })).catch(() => {});
+    if (stale) (picks === saved?.picks ? heroPicks(type, nl) : Promise.resolve(picks)).then(p => { if (p.length && !heroPicks.partial) store.set(key, { t: Date.now(), picks: p }); heroPicks.partial = false; }).catch(() => {});
     const slides = picks.map(({ it, text, bg }) => {
       const k = favKey(type, it.id); items.set(k, { ...it, type });
       return {
@@ -1117,7 +1138,7 @@ function openGridPaged(title, type) {
   const list = [];
   let total = Infinity, loading = false;
   const page = () => api(`/api/all?type=${type}&offset=${list.length}&limit=120`);
-  openGridItems(title, type, page().then(r => { total = r.total; list.push(...r.items); return list; }), async grid => {
+  openGridItems(title, type, page().then(r => { total = r.total; store.set('c:/api/all?type=' + type, { total: r.total }); list.push(...r.items); return list; }), async grid => {
     if (loading || list.length >= total) return false;
     loading = true;
     try { const r = await page(); list.push(...r.items); grid.insertAdjacentHTML('beforeend', r.items.map(x => cardHTML(type, x)).join('')); }
@@ -1309,6 +1330,17 @@ async function openMovie(it) {
   loadingSheet(it);
   let info = {};
   try { info = await getInfo('vod', it.id); } catch {}
+  // Geen info (bijv. een oude CAM-versie die de aanbieder heeft weggehaald, of even druk): die van een andere versie
+  // van dezelfde film gebruiken, zodat je toch beschrijving, lengte, acteurs en trailer ziet
+  if (!info.info || Array.isArray(info.info)) {
+    try {
+      const vs = await api(`/api/versions?type=vod&id=${encodeURIComponent(it.id)}&name=${encodeURIComponent(it.n)}`);
+      for (const v of vs.filter(v => String(v.id) !== String(it.id)).slice(0, 2)) {
+        const ai = await getInfo('vod', v.id).catch(() => null);
+        if (ai && ai.info && !Array.isArray(ai.info)) { info = { ...ai, movie_data: info.movie_data || ai.movie_data, _from: v, _gone: !info.movie_data }; break; }
+      }
+    } catch {}
+  }
   const md = info.movie_data || {};
   const raw = Array.isArray(info.info) ? {} : info.info || {};
   const i = metaMatches(it.n, raw) ? raw : { duration_secs: raw.duration_secs, duration: raw.duration };
@@ -1337,8 +1369,10 @@ async function openMovie(it) {
   const go = (start, v, rest) => playVod({ kind: 'movie', id: v ? v.id : it.id, ext: v ? v.e || 'mp4' : ext, hq: v ? !!v.hq : !!it.hq, start, duration: dur, title: tidyName(i.name || it.n), sub: (i.releasedate || '').slice(0, 4), favKey: k,
     subInfo: { type: 'movie', name: i.o_name || i.name || it.n, year: (i.releasedate || '').slice(0, 4) || nameYearOf(it.n), tmdb: i.tmdb_id || '' },
     item: v ? { ...it, hq: v.hq, alt: rest.map(x => ({ id: x.id, e: x.e })) } : it, hist: { k: hk, type: 'vod', id: it.id, n: it.n, i: it.i } });
-  $('#mPlay').onclick = () => go(resume);
-  $('#mRestart') && ($('#mRestart').onclick = () => go(0));
+  // Deze versie bestaat niet meer bij de aanbieder: de andere versie afspelen
+  const alive = info._gone ? info._from : undefined;
+  $('#mPlay').onclick = () => go(resume, alive, []);
+  $('#mRestart') && ($('#mRestart').onclick = () => go(0, alive, []));
   addTvButton(() => go(resume));
   sourceButton('vod', it, () => it.id, (v, rest) => go(resume, v, rest));
 }
@@ -1484,7 +1518,9 @@ function closePlayer() {
   saveProgress();
   // Zelf gesloten: alles wat nog liep (andere bron zoeken, opnieuw proberen) stopt hier, er start niets meer vanzelf
   P.token = (P.token || 0) + 1; P.src = null; P.stages = null; P.opts = null;
-  hideNextUp(); toggleIntro(false);
+  hideNextUp(); toggleIntro(false); setAudioOnly(false);
+  if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
+  try { if ('mediaSession' in navigator) navigator.mediaSession.metadata = null; } catch {}
   destroyEngines();
   if (!P.casting) stopStreams();
   P.casting = false; P.waitFree = false;
@@ -1505,10 +1541,16 @@ function setLoading(on) { playerEl.classList.toggle('loading', on); }
 function showMsg(title, text, buttons = '') { const m = $('#pMsg'); m.innerHTML = `<h3>${esc(title)}</h3><p>${text}</p>${buttons}`; m.hidden = false; setLoading(false); }
 function hideMsg() { $('#pMsg').hidden = true; }
 
+// Video via een eigen adres laden (pc: localhost <-> 127.0.0.1). Chrome geeft elk adres maar 6 verbindingen;
+// zo kunnen wachtende app-vragen (gids, posters, info) de film of zender nooit meer laten vastlopen (2026-12-12).
+function mediaURL(src) {
+  const h = location.hostname, alt = h === 'localhost' ? '127.0.0.1' : h === '127.0.0.1' ? 'localhost' : '';
+  return alt && /^\/play\//.test(src) ? `${location.protocol}//${alt}:${location.port}${src}` : src;
+}
 async function attach(src, { forceNative = false } = {}) {
   if (playerEl.hidden) return; // speler al gesloten
   destroyEngines();
-  P.src = src;
+  P.src = src; P.holds = 0; P.bufPaused = false; if (bufHold) { clearInterval(bufHold); bufHold = null; }
   setLoading(true); hideMsg();
   const isHls = /\.m3u8(\?|$)/.test(src);
   if (isHls && !APPLE_NATIVE && !forceNative) {
@@ -1539,10 +1581,10 @@ async function attach(src, { forceNative = false } = {}) {
       if (d.type === Hls.ErrorTypes.NETWORK_ERROR && P.tries++ < 1) { setTimeout(() => hls.startLoad(), 800); return; }
       fallback();
     });
-    hls.loadSource(src);
+    hls.loadSource(mediaURL(src));
     hls.attachMedia(video);
   } else {
-    video.src = src;
+    video.src = mediaURL(src);
     video.play().catch(() => playerEl.classList.add('paused'));
   }
   if (!P.live) refreshExt();
@@ -1688,8 +1730,8 @@ function nextExt() {
 function availableSubs() {
   const own = P.hls ? (P.hls.subtitleTracks || []).map((t, i) => ({ i, lang: /^(nl|nld|dut)/i.test(t.lang || t.name) ? 'nl' : /^(en|eng)/i.test(t.lang || t.name) ? 'en' : '' })).filter(x => x.lang)
     : subAvail.map(lang => ({ lang }));
-  // Heeft de film zelf ondertitels, dan alleen die (zoals vroeger). Internet alleen voor films zonder eigen ondertitels.
-  if (!own.length) for (const lang of ['nl', 'en']) if (extFor(lang).length) own.push({ lang, ext: true });
+  // Eigen ondertitels van de film gaan voor. Mist een taal (bijv. alleen Engels erin), dan die taal van internet.
+  for (const lang of ['nl', 'en']) if (!own.some(x => x.lang === lang) && extFor(lang).length) own.push({ lang, ext: true });
   return own;
 }
 function applySubPref() {
@@ -1766,10 +1808,47 @@ async function startStage() {
   if (playerEl.hidden) return;
   if (!window.mpegts?.getFeatureList().mseLivePlayback) return fallback();
   destroyEngines(); P.src = src; setLoading(true);
-  const pl = P.ts = mpegts.createPlayer({ type: 'mpegts', isLive: true, url: `${location.origin}/play/live/${P.stream}.ts` }, { enableWorker: true, liveBufferLatencyChasing: true, liveBufferLatencyMaxLatency: 6, liveBufferLatencyMinRemain: 1.5, lazyLoad: false });
+  // Zo live mogelijk zonder haperen (Henri, 2026-12-13): elke zender begint veilig met ~6 s voorraad. Loopt het
+  // stabiel, dan schuift hij ongemerkt dichter naar live (4% sneller afspelen); wordt de voorraad krap, dan
+  // ongemerkt weer langer (4% langzamer). Nooit springen. Elke nieuwe zender begint opnieuw.
+  const pl = P.ts = mpegts.createPlayer({ type: 'mpegts', isLive: true, url: `${location.origin}/play/live/${P.stream}.ts` }, { enableWorker: true, lazyLoad: false,
+    liveBufferLatencyChasing: false, liveSync: false });
   pl.attachMediaElement(video); pl.load();
   pl.on(mpegts.Events.ERROR, () => fallback());
-  video.play().catch(() => {});
+  P.userPaused = false;
+  liveCtl(pl);
+  liveGate(pl, 3000);
+}
+// Regelaar per zender: G = gewenste voorraad (begint op 6 s), F = ondergrens (begint op 2 s, gaat omhoog als het
+// krap werd). Elke 20 s rustig = G een halve seconde omlaag (tot F). Bijna leeg = F en G omhoog.
+const LIVE_START = 6, LIVE_MIN = 2, LIVE_MAX = 10;
+function liveCtl(pl) {
+  clearInterval(P.lcT);
+  const c = P.lc = { G: LIVE_START, F: LIVE_MIN, changed: Date.now(), low: 0 };
+  P.lcT = setInterval(() => {
+    if (P.ts !== pl || playerEl.hidden) { clearInterval(P.lcT); video.playbackRate = 1; return; }
+    if (video.paused || P.liveGate) return;
+    const a = ahead(), now = Date.now();
+    if (a < 1.2 && now - c.low > 10000) { c.low = now; c.F = Math.min(LIVE_MAX - 1, Math.max(c.F, c.G - 1) + 1.5); c.G = Math.max(c.G, c.F + 1); c.changed = now; }
+    else if (now - c.changed > 20000 && c.G > c.F) { c.G = Math.max(c.F, c.G - 0.5); c.changed = now; }
+    const r = a > c.G + 0.4 ? 1.04 : a < c.G - 0.4 ? 0.96 : 1;
+    if (video.playbackRate !== r) video.playbackRate = r;
+  }, 1000);
+}
+const liveGoal = () => P.lc?.G || LIVE_START;
+// Pas beginnen (of na een hapering verder) als de voorraad er is. Bij het starten hooguit 3 s wachten (dan bouwt de
+// regelaar de rest ongemerkt op), na een hapering hooguit 5 s.
+function liveGate(pl, maxWait = 5000) {
+  if (P.liveGate === pl || P.userPaused) return;
+  const t0 = Date.now();
+  P.liveGate = pl; P.bufPaused = true; video.pause(); setLoading(true);
+  const t = setInterval(() => {
+    const gone = P.ts !== pl || playerEl.hidden;
+    if (gone || ahead() >= liveGoal() || (ahead() > 0.5 && Date.now() - t0 > maxWait) || Date.now() - t0 > 15000) {
+      clearInterval(t); if (P.liveGate !== pl) return; P.liveGate = null; P.bufPaused = false;
+      if (!gone) video.play().catch(() => playerEl.classList.add('paused'));
+    }
+  }, 200);
 }
 function fallback() {
   if (playerEl.hidden) return; // zelf gesloten: geen andere bron proberen
@@ -1938,11 +2017,43 @@ function saveProgress() {
 }
 
 // Video-events
-video.addEventListener('waiting', () => setLoading(true));
-video.addEventListener('playing', () => { setLoading(false); playerEl.classList.remove('paused'); P.tries = 0; startStats(); });
+// Voorraad bij films en series (2026-12-12): de aanbieder levert vaak maar net zo snel als de film nodig heeft.
+// Dan haperde de speler om de paar seconden. Nu: raakt het op, dan even wachten tot er een flinke voorraad klaarstaat
+// (eerst 20 s, daarna 40 s) en pas dan verder. Liever één keer kort laden dan steeds opnieuw.
+const ahead = () => { const b = video.buffered, t = video.currentTime; for (let i = 0; i < b.length; i++) if (b.start(i) <= t + 0.5 && b.end(i) > t) return b.end(i) - t; return 0; };
+let bufHold = null;
+function holdForBuffer() {
+  // Net gestart of net doorgespoeld (nog niet gespeeld met dit adres)? Dan niet: dat laden is gewoon het begin
+  if (P.live || P.hls || IS_APP || bufHold || video.paused || playerEl.hidden || P.playedSrc !== P.src) return;
+  P.holds = (P.holds || 0) + 1;
+  const need = P.holds === 1 ? 20 : 40, src = P.src, t0 = Date.now();
+  let best = 0, grewAt = Date.now();
+  bufHold = setInterval(() => {
+    const left = (totalTime() || 0) - (P.offset + video.currentTime), a = ahead();
+    if (a > best + 0.2) { best = a; grewAt = Date.now(); }
+    // Klaar met wachten: genoeg voorraad, bijna het einde, de browser laadt niet verder tijdens pauze (dan gewoon
+    // spelen, anders bleef hij tot 90 s stilstaan), of na 90 s toch maar proberen
+    if (P.src !== src || playerEl.hidden || a >= Math.min(need, Math.max(1, left - 2)) || (a >= 2 && Date.now() - grewAt > 2500) || Date.now() - grewAt > 8000 || Date.now() - t0 > 90e3) {
+      clearInterval(bufHold); bufHold = null; P.bufPaused = false;
+      if (P.src === src && !playerEl.hidden && video.paused && !P.userPaused) video.play().catch(() => {});
+      if (P.src === src) setLoading(false);
+    }
+  }, 400);
+  P.bufPaused = true; P.userPaused = false; video.pause(); setLoading(true);
+}
+video.addEventListener('waiting', () => { setLoading(true); if (P.live && P.ts && video.currentTime > 0.5) { if (P.lc) { P.lc.F = Math.min(LIVE_MAX - 1, Math.max(P.lc.F, P.lc.G) + 1); P.lc.G = Math.max(P.lc.G, P.lc.F + 1); P.lc.changed = Date.now(); } liveGate(P.ts); } if (video.currentTime > 0.5 || P.offset) holdForBuffer(); });
+video.addEventListener('playing', () => { P.playedSrc = P.src; setLoading(false); playerEl.classList.remove('paused'); P.tries = 0; startStats(); });
 video.addEventListener('canplay', () => setLoading(false));
-video.addEventListener('pause', () => { playerEl.classList.add('paused'); poke(); });
-video.addEventListener('play', () => playerEl.classList.remove('paused'));
+video.addEventListener('pause', () => { if (P.bufPaused) return setLoading(true); P.userPaused = true; P.pausedAt = Date.now(); playerEl.classList.add('paused'); poke(); });
+video.addEventListener('play', () => {
+  P.userPaused = false; playerEl.classList.remove('paused');
+  // Live na een pauze: meteen weer zo live mogelijk (naar het nieuwste stuk dat al binnen is, geen nieuwe verbinding)
+  const was = P.pausedAt; P.pausedAt = 0;
+  if (!P.live || !was || Date.now() - was < 1500) return;
+  const sync = P.hls?.liveSyncPosition, b = video.buffered;
+  const edge = Number.isFinite(sync) && sync > 0 ? sync : b.length ? b.end(b.length - 1) - liveGoal() : 0; // met voorraad, anders direct weer haperen
+  if (edge - video.currentTime > 1.5) video.currentTime = edge;
+});
 video.addEventListener('error', () => {
   if (P.hls || P.ts || playerEl.hidden || !video.getAttribute('src')) return;
   if (P.live && P.tries++ < 1) { setTimeout(() => attach(P.src), 800); return; }
@@ -2051,7 +2162,8 @@ function startStats() {
   }, 2000);
   updateBadge();
 }
-function cancelStats() { clearInterval(statTimer); statTimer = null; fps = 0; }
+let speed = null;
+function cancelStats() { clearInterval(statTimer); statTimer = null; fps = 0; speed = null; }
 function updateBadge() {
   const h = video.videoHeight, w = video.videoWidth; if (!h) return;
   const label = w >= 3800 || h >= 2100 ? '4K' : w >= 2500 || h >= 1400 ? '1440p' : w >= 1900 || h >= 1000 ? '1080p' : w >= 1260 || h >= 700 ? '720p' : h + 'p';
@@ -2078,8 +2190,83 @@ function toggleFull() {
   if (playerEl.requestFullscreen) playerEl.requestFullscreen().catch(() => {});
   else video.webkitEnterFullscreen?.();
 }
-video.addEventListener('dblclick', toggleFull);
-video.addEventListener('click', () => { if (matchMedia('(hover: hover)').matches) togglePlay(); });
+// Klikken in beeld (pc), zoals YouTube: 1 klik = pauze, dubbelklik links/rechts = 10 s terug/vooruit
+// (blijf klikken = telkens 10 s verder), dubbelklik in het midden = volledig scherm
+let clickT = 0, lastPtr = 'mouse';
+// Alleen echte muisklikken: een tik op een touchscreen (telefoon, tablet) opent de bediening en pauzeert NIET
+addEventListener('pointerdown', e => { lastPtr = e.pointerType || 'mouse'; }, { capture: true, passive: true });
+addEventListener('touchstart', () => { lastPtr = 'touch'; }, { capture: true, passive: true });
+playerEl.addEventListener('click', e => {
+  if (IS_APP || lastPtr !== 'mouse' || (e.pointerType && e.pointerType !== 'mouse') || !matchMedia('(hover: hover)').matches || e.target.closest('button, a, input, .p-top, .p-bottom, .p-side, .p-msg, .next-up, .skip-btn, .keys-pop, .audio-cover')) return;
+  const r = playerEl.getBoundingClientRect(), x = (e.clientX - r.left) / r.width;
+  const side = P.live ? 0 : x < 0.3 ? -1 : x > 0.7 ? 1 : 0;
+  if (side) {
+    clearTimeout(clickT);
+    if (e.detail >= 2) { flashSide(side); skipBy(side * 10); return; }
+    clickT = setTimeout(togglePlay, 260); // wachten: misschien komt er nog een klik
+    return;
+  }
+  if (e.detail === 2) { togglePlay(); toggleFull(); return; } // eerste klik zette al op pauze: terugdraaien
+  if (e.detail === 1) togglePlay();
+});
+function flashSide(side) {
+  const f = $('#pFlash'); if (!f) return;
+  f.classList.toggle('at-l', side < 0); f.classList.toggle('at-r', side > 0);
+  clearTimeout(flashSide.t); flashSide.t = setTimeout(() => f.classList.remove('at-l', 'at-r'), 700);
+}
+
+// ---- Alleen geluid (live tv): beeld uit, geluid speelt door. Fijn voor radio of het nieuws op de achtergrond ----
+// Blijft aan als je zapt; uit zodra je de speler sluit. Bij hls kiest hij dan de lichtste versie (minder data).
+function setAudioOnly(on) {
+  P.audioOnly = !!on && !!P.live;
+  playerEl.classList.toggle('audio-only', P.audioOnly);
+  $('#pAudio')?.classList.toggle('on', P.audioOnly);
+  let c = $('#pAudioCover');
+  if (P.audioOnly) {
+    if (!c) {
+      c = document.createElement('div'); c.id = 'pAudioCover'; c.className = 'audio-cover';
+      playerEl.insertBefore(c, $('#pUi'));
+    }
+    const it = P.item || {};
+    if (c.dataset.id !== String(it.id)) {
+      c.dataset.id = it.id;
+      c.innerHTML = `${it.i ? `<img src="${esc(it.i)}" alt="" onerror="this.remove()">` : ''}<b>${esc(tidyName(it.n || ''))}</b>
+        <div class="ac-bars"><i></i><i></i><i></i><i></i><i></i></div><span>Alleen geluid</span>`;
+    }
+    if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
+  } else c?.remove();
+  if (P.hls && P.hls.levels?.length > 1) P.hls.autoLevelCapping = P.audioOnly ? 0 : -1;
+  updateMediaInfo();
+}
+$('#pAudio')?.addEventListener('click', e => { e.stopPropagation(); setAudioOnly(!P.audioOnly); toast(P.audioOnly ? 'Alleen geluid' : 'Beeld weer aan'); });
+video.addEventListener('playing', () => { if (P.audioOnly) setAudioOnly(true); else updateMediaInfo(); });
+
+// Naam en logo in het Windows-mediavenster (volumetoetsen / taakbalk), ook met alleen geluid
+function updateMediaInfo() {
+  if (!('mediaSession' in navigator) || playerEl.hidden) return;
+  try {
+    const it = P.item || {}, title = P.live ? tidyName(it.n || '') : (P.opts?.title || '');
+    const art = P.live ? it.i : null;
+    navigator.mediaSession.metadata = new MediaMetadata({ title, artist: P.live ? (P.audioOnly ? 'Live, alleen geluid' : 'Live tv') : (P.opts?.sub || ''), artwork: art ? [{ src: new URL(art, location.href).href }] : [] });
+  } catch {}
+}
+
+// ---- Zwevend venster: klik je de app weg (ander venster, minimaliseren) terwijl er iets speelt,
+// dan blijft het beeld klein in een hoek van je scherm (beeld-in-beeld). Terug in de app: venster weer weg.
+let autoPip = false;
+const pipWanted = () => !playerEl.hidden && !video.paused && !P.audioOnly && video.readyState >= 2 && !document.pictureInPictureElement && store.get('autoPip', true) && !IS_IOS && !S.session?.app;
+async function enterAutoPip() {
+  if (!pipWanted() || !video.requestPictureInPicture) return;
+  try { await video.requestPictureInPicture(); autoPip = true; } catch {}
+}
+try { navigator.mediaSession?.setActionHandler('enterpictureinpicture', enterAutoPip); } catch {}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) enterAutoPip();
+  else if (autoPip && document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
+});
+window.addEventListener('blur', () => setTimeout(() => { if (!document.hasFocus()) enterAutoPip(); }, 150));
+window.addEventListener('focus', () => { if (autoPip && document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {}); });
+video.addEventListener('leavepictureinpicture', () => { autoPip = false; });
 
 // ---- Tijdbalk zoals Netflix: voorbeeldbeeldje boven de balk tijdens het schuiven of erover bewegen ----
 // Beeldjes maakt de pc (alleen het dichtstbijzijnde sleutelbeeld, 320 breed), per 10 seconden en één tegelijk:
@@ -2240,7 +2427,7 @@ $('#pCast').onclick = async () => {
   if (video.remote && video.remote.state !== 'connected') {
     if (P.hls && video.canPlayType('application/vnd.apple.mpegurl')) {
       const src = P.live && S.session?.ffmpeg ? `/play/fmp4/c/${P.stream}/index.m3u8` : P.src;
-      P.hls.destroy(); P.hls = null; P.src = src; video.src = src; video.play().catch(() => {});
+      P.hls.destroy(); P.hls = null; P.src = src; video.src = mediaURL(src); video.play().catch(() => {});
     }
     if (!P.hls && !P.ts && !P.remux) { video.remote.prompt().catch(() => castHelp()); return; }
   }
@@ -2267,19 +2454,52 @@ function poke() {
 }
 ['mousemove', 'touchstart', 'keydown'].forEach(t => playerEl.addEventListener(t, poke, { passive: true }));
 
-// Toetsenbord
+// Toetsenbord (pc)
+const KEYS_HELP = [['Spatie / K', 'Pauze of verder'], ['← →', '10 s terug of vooruit'], ['J / L', '10 s terug of vooruit'], ['↑ ↓', 'Volume (film) of zender (live)'],
+  ['F', 'Volledig scherm'], ['A', 'Alleen geluid (live)'], ['Dubbelklik links/rechts', '10 s terug of vooruit'], ['M', 'Geluid uit of aan'], ['S', 'Intro overslaan'], ['N', 'Volgende aflevering'], ['C', 'Ondertiteling wisselen'],
+  ['0 t/m 9', 'Naar 0% t/m 90% van de film'], ['Esc', 'Terug'], ['?', 'Deze lijst']];
+function showKeys() {
+  let k = $('#pKeys');
+  if (k) { k.remove(); return; }
+  k = document.createElement('div'); k.id = 'pKeys'; k.className = 'keys-pop';
+  k.innerHTML = '<h4>Sneltoetsen</h4><ul>' + KEYS_HELP.map(([a, b]) => `<li><kbd>${a}</kbd><span>${b}</span></li>`).join('') + '</ul>';
+  k.onclick = () => k.remove();
+  playerEl.appendChild(k);
+}
+function setVol(d) {
+  video.muted = false;
+  video.volume = Math.max(0, Math.min(1, Math.round((video.volume + d) * 20) / 20));
+  toast('Volume ' + Math.round(video.volume * 100) + '%');
+}
 document.addEventListener('keydown', e => {
-  if (e.target.matches('input, textarea')) return;
+  if (e.target.matches('input, textarea, select, [contenteditable]') || e.ctrlKey || e.metaKey || e.altKey) return;
   if (!playerEl.hidden) {
-    const k = e.key;
+    const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    const vod = !P.live;
     if (k === ' ' || k === 'k') { e.preventDefault(); togglePlay(); }
     else if (k === 'f') toggleFull();
-    else if (k === 'm') video.muted = !video.muted;
-    else if (k === 'Escape') { if (!$('#pSide').hidden) $('#pSide').hidden = true; else if (!document.fullscreenElement) closeTop(); }
+    else if (k === 'm') { video.muted = !video.muted; toast(video.muted ? 'Geluid uit' : 'Geluid aan'); }
+    else if (k === '?' || k === 'h') showKeys();
+    else if (k === 'Escape') { if ($('#pKeys')) $('#pKeys').remove(); else if (!$('#pSide').hidden) $('#pSide').hidden = true; else if (!document.fullscreenElement) closeTop(); }
     else if (P.live && (k === 'ArrowUp' || k === 'PageUp')) { e.preventDefault(); zap(-1); }
     else if (P.live && (k === 'ArrowDown' || k === 'PageDown')) { e.preventDefault(); zap(1); }
-    else if (!P.live && (k === 'ArrowRight' || k === 'l')) { e.preventDefault(); skipBy(10); }
-    else if (!P.live && (k === 'ArrowLeft' || k === 'j')) { e.preventDefault(); skipBy(-10); }
+    else if (vod && k === 'ArrowUp') { e.preventDefault(); setVol(0.1); }
+    else if (vod && k === 'ArrowDown') { e.preventDefault(); setVol(-0.1); }
+    else if (vod && (k === 'ArrowRight' || k === 'l')) { e.preventDefault(); skipBy(10); }
+    else if (vod && (k === 'ArrowLeft' || k === 'j')) { e.preventDefault(); skipBy(-10); }
+    else if (vod && k === 's') {
+      // Intro/recap-knop in beeld (of het stuk loopt nog)? Daaroverheen springen
+      const c = curTime(), w = $('#pIntro')?._w || (P.opts?.skipW || []).find(x => c >= x.s - 0.5 && c < x.e - 1);
+      if (w) { w.done = true; toggleIntro(null); seekVod(w.e + 0.3); }
+      else toast('Geen intro om over te slaan');
+    }
+    else if (vod && k === 'n') {
+      const n = P.opts?.next;
+      if (n) { hideNextUp(); saveProgress(); n(); } else toast('Geen volgende aflevering');
+    }
+    else if (P.live && k === 'a') $('#pAudio')?.click();
+    else if (vod && k === 'c') { e.preventDefault(); $('#pSubs')?.click(); }
+    else if (vod && /^[0-9]$/.test(k) && totalTime()) seekVod(totalTime() * Number(k) / 10);
     return;
   }
   if (e.key === 'Escape' && layers.length) closeTop();
@@ -2354,7 +2574,10 @@ $('#accountBtn').onclick = async () => {
   });
   $('#reloadAll').onclick = async e => {
     const b = e.currentTarget; b.disabled = true; b.textContent = 'Bezig met laden…';
-    try { await api('/api/refresh', { method: 'POST' }); } catch {}
+    let r = null;
+    try { r = await api('/api/refresh', { method: 'POST' }); } catch {}
+    // Aanbieder nu niet bereikbaar (pauze)? Dan niets weggooien: wat je hebt blijft staan
+    if (r && r.ok === false) { b.disabled = false; b.textContent = 'Verversen'; toast(r.error || 'Even pauze bij de aanbieder, probeer het later'); return; }
     // Ook alles wat dit apparaat onthouden had weggooien, en de pagina's opnieuw opbouwen
     for (const k of Object.keys(localStorage)) if (k.startsWith('c:')) localStorage.removeItem(k);
     S.cats = {}; S.lists.clear(); infoCache.clear();
@@ -2735,7 +2958,9 @@ function showConns(c) {
   pill.classList.toggle('full', free <= 0);
   pill.classList.toggle('free', others === 0 && free > 0);
   const who = others === 0 ? (mine ? 'Alleen jij kijkt' : 'Niemand kijkt') : `${others} ${others === 1 ? 'ander scherm kijkt' : 'andere schermen kijken'}`;
-  $('span', pill).textContent = `${who} · ${free > 0 ? free + ' vrij' : 'vol'}`;
+  // Snelheid waarmee een film/serie binnenkomt (telt de pc zelf, geen extra vragen aan de aanbieder)
+  const sp = c.speed && c.speed.mbit > 0 ? ` · ${String(c.speed.mbit).replace('.', ',')} Mbit/s` : '';
+  $('span', pill).textContent = `${who} · ${free > 0 ? free + ' vrij' : 'vol'}${sp}`;
   pill.title = 'Tik voor wie er op welk account kijkt';
   if ($('#connPop')) renderConnPop();
 }

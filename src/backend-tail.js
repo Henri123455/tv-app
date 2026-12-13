@@ -39,10 +39,38 @@ const fullReady = {}, fullLoading = {};
 function loadFull(type) {
   return fullLoading[type] ||= fetchList(type).then(l => (fullReady[type] = l)).catch(e => { delete fullLoading[type]; throw e; });
 }
+// Niet wachten tot alle ~40 categorieën binnen zijn (bij de eerste start duurde dat minuten, want de aanbieder mag
+// maar rustig gevraagd worden): wat er al is meteen tonen, de rest komt op de achtergrond binnen.
+const nlGot = { vod: new Map(), series: new Map() }, nlAll = {};
+// Eigen rij voor categorielijsten: hooguit 2 tegelijk onderweg, en het scherm dat je nu opent gaat voor
+const catQ = []; let catBusy = 0;
+function pumpCat() {
+  while (catBusy < 2 && catQ.length) {
+    const j = catQ.shift(); catBusy++;
+    fetchList(j.type, j.id).then(j.res, () => j.res([])).finally(() => { catBusy--; pumpCat(); });
+  }
+}
+function queueCat(type, id) {
+  if (cache.has(`l6:${type}:${id}`)) return fetchList(type, id).catch(() => []);
+  const had = catQ.find(j => j.type === type && j.id === id);
+  if (had) return had.p;
+  const j = { type, id }; j.p = new Promise(res => { j.res = res; }); catQ.push(j); pumpCat(); return j.p;
+}
+const preferCats = type => { const mine = catQ.filter(j => j.type === type), rest = catQ.filter(j => j.type !== type); catQ.length = 0; catQ.push(...mine, ...rest); };
 async function nlItems(type) {
-  const cats = await categories(type);
-  const parts = await Promise.all(cats.filter(c => c.code === 'NL').map(c => fetchList(type, c.id)));
-  return concatStable('nl:' + type, parts);
+  // Kinder-categorieën als laatste ophalen (die rijen staan onderaan; de rest zie je eerst)
+  const cats = (await categories(type)).filter(c => c.code === 'NL').map((c, i) => [KIDS_CAT.test(plain(c.name).toUpperCase()) ? 1 : 0, i, c]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(e => e[2]);
+  const got = nlGot[type];
+  const ps = cats.map(c => queueCat(type, c.id).then(l => { got.set(c.id, l); return l; }));
+  preferCats(type);
+  // Melden dat alles binnen is: alleen als er eerst iets ontbrak (één keer), anders zou de app blijven herladen
+  const missing = got.size < cats.length;
+  const all = nlAll[type] ||= Promise.all(ps).then(() => { if (missing) window.dispatchEvent(new Event('tv:lists')); });
+  const t0 = Date.now();
+  // Is er al iets? Dan meteen dat tonen. Anders wachten op de eerste twee categorieën (hooguit 6 s)
+  while (got.size < Math.min(2, cats.length) && Date.now() - t0 < 6000) await Promise.race([all, new Promise(r => setTimeout(r, 120))]);
+  if (got.size >= cats.length) delete nlAll[type];
+  return concatStable('nl:' + type, cats.map(c => got.get(c.id)).filter(Boolean));
 }
 async function list(type, cat) {
   if (type === 'live') return fetchList('live', cat);
@@ -54,15 +82,56 @@ async function list(type, cat) {
 }
 
 // Alleen de gevraagde categorieën ophalen (bijv. de kinder-categorieën), niet alles
+// (niet wachten op wat nog niet binnen is: dan eerst zonder, bij de volgende keer met)
 async function listCats(type, ids) {
-  const parts = await Promise.all([...ids].map(id => fetchList(type, id).catch(() => [])));
-  return concatStable(`cats:${type}:${[...ids].join(',')}`, parts);
+  await nlItems(type);
+  const got = nlGot[type] || new Map();
+  return concatStable(`cats:${type}:${[...ids].join(',')}`, [...ids].map(id => got.get(id)).filter(Boolean));
 }
 
 // Profielen, lijstjes en verder kijken: op de telefoon zelf
 const COLORS = ['#ff375f', '#0a84ff', '#30d158', '#ff9f0a', '#bf5af2', '#64d2ff', '#ffd60a', '#ac8e68'];
 const profiles = () => readJSON('profiles', []);
 const profData = id => readJSON('prof:' + id, { favs: [], history: [] });
+// ---- Weggehaalde films/series uit Verder kijken en Mijn lijst halen (zelfde regels als op de pc) ----
+// Alleen als het ZEKER weg is: niet in de complete, verse lijst (minder dan 6 uur oud, groot genoeg) EN de aanbieder
+// zegt zelf bij dat nummer dat er niets is. Op de telefoon alleen als de complete lijst toch al geladen is (zoeken,
+// Alle films): nooit extra 30 MB downloaden alleen hiervoor. Eén keer per dag.
+let gone = new Set(readJSON('weg', []));
+const notGone = l => (Array.isArray(l) ? l : []).filter(x => !gone.has(x.k || (x.type + ':' + x.id)));
+async function checkGone() {
+  if (!cfg || braked()) return false;
+  const sets = {};
+  for (const type of ['vod', 'series']) {
+    const h = cache.get('l6:' + type + ':all'), l = fullReady[type];
+    if (!h || !Array.isArray(l) || Date.now() - h.t > 6 * 3600e3 || l.length < (type === 'vod' ? 5000 : 1000)) continue;
+    sets[type] = new Set(l.map(x => String(x.id)));
+  }
+  if (!Object.keys(sets).length) return false;
+  const cand = new Map();
+  for (const p of profiles()) { const d = profData(p.id); for (const x of [...(d.history || []), ...(d.favs || [])]) {
+    const k = x.k || (x.type + ':' + x.id);
+    if ((x.type === 'vod' || x.type === 'series') && sets[x.type] && !sets[x.type].has(String(x.id)) && !gone.has(k)) cand.set(k, x);
+  } }
+  let n = 0;
+  for (const [k, x] of [...cand].slice(0, 10)) {
+    try {
+      const j = x.type === 'vod' ? await api({ action: 'get_vod_info', vod_id: x.id, _bg: 1 }) : await api({ action: 'get_series_info', series_id: x.id, _bg: 1 });
+      const empty = x.type === 'vod' ? !j?.movie_data?.stream_id : !Object.keys(j?.episodes || {}).length && (!j?.info || Array.isArray(j.info) || !j.info.name);
+      if (empty) { gone.add(k); n++; }
+    } catch {}
+  }
+  if (n) {
+    writeJSON('weg', [...gone]);
+    for (const p of profiles()) { const d = profData(p.id); d.history = notGone(d.history); d.favs = notGone(d.favs); writeJSON('prof:' + p.id, d); }
+  }
+  return true;
+}
+function dailyGone() {
+  if (Date.now() - (readJSON('weg-controle', 0) || 0) < 24 * 3600e3) return;
+  checkGone().then(ok => { if (ok) writeJSON('weg-controle', Date.now()); }).catch(() => {});
+}
+setTimeout(() => { dailyGone(); setInterval(dailyGone, 3600e3); }, 3 * 60e3);
 const newId = () => [...crypto.getRandomValues(new Uint8Array(5))].map(b => b.toString(16).padStart(2, '0')).join('');
 
 const searchCache = new Map();
@@ -152,11 +221,12 @@ async function route(url, init) {
     localStorage.removeItem('tv:prof:' + m[1]);
     return { ok: true };
   }
+  if (p === '/api/gone') return [...gone];
   if ((m = p.match(/^\/api\/me\/(favs|history)$/))) {
     if (!profileId || !profiles().some(x => x.id === profileId)) throw new HttpError(400, 'Geen profiel');
     const d = profData(profileId);
-    if (method === 'PUT') { const b = body(); d[m[1]] = Array.isArray(b) ? b.slice(0, 500) : []; writeJSON('prof:' + profileId, d); return { ok: true }; }
-    return d[m[1]] || [];
+    if (method === 'PUT') { const b = body(); d[m[1]] = notGone(b).slice(0, 500); writeJSON('prof:' + profileId, d); return { ok: true }; }
+    return notGone(d[m[1]]);
   }
 
   if (!cfg) throw new HttpError(401, 'Niet ingelogd');
@@ -165,10 +235,11 @@ async function route(url, init) {
   if (p === '/api/refresh' && method === 'POST') {
     // Alleen de lijsten en de gids opnieuw; info/posters blijven (alles opnieuw = honderden vragen = blokkade)
     const LIST = /(^||)(cat:|l6:|epg:)/;
-    for (const k of [...cache.keys()]) if (LIST.test(k)) cache.delete(k);
+    // Bewaarde lijsten NIET weggooien (gaf op de pc een lege app toen de aanbieder niet antwoordde, 2026-12-05):
+    // alleen als verouderd markeren, dan worden ze op een rustig moment opnieuw gehaald.
+    if (braked()) return { ok: false, error: 'Even pauze bij de aanbieder, probeer het later' };
+    for (const [k, h] of cache) if (LIST.test(k)) { h.t = 0; h.queued = false; h.busy = false; }
     stable.clear(); searchCache.clear();
-    for (const t of ['vod', 'series']) { delete fullReady[t]; delete fullLoading[t]; }
-    await idb.clearWhere(k => LIST.test(k));
     await route('/api/home?type=live', {});
     warmUp();
     return { ok: true };
@@ -236,8 +307,16 @@ async function route(url, init) {
   if (p === '/api/top') return top10(['live', 'vod', 'series'].includes(q.type) ? q.type : 'live');
   if (p === '/api/archive/channels') return archiveChannels();
   if (p === '/api/archive/day') return archiveDay(q.id, q.date);
-  if (p === '/api/vodinfo') return cached('vi:' + q.id, () => api({ action: 'get_vod_info', vod_id: q.id, _bg: 'now' }), true, 7 * 864e5);
-  if (p === '/api/seriesinfo') return cached('si:' + q.id, () => api({ action: 'get_series_info', series_id: q.id, _bg: 'now' }), true, 864e5);
+  // pre=1: alvast (vinger op een kaart, banner): achtergrondwerk. Zonder pre: echt geopend, dan gaat hij voor
+  // (ook als hij al als achtergrondwerk in de rij stond, bijv. voor een jaartal of poster).
+  if (p === '/api/vodinfo' || p === '/api/seriesinfo') {
+    const vod = p === '/api/vodinfo', k = (vod ? 'vi:' : 'si:') + q.id;
+    const pr = cached(k, () => api({ action: vod ? 'get_vod_info' : 'get_series_info', [vod ? 'vod_id' : 'series_id']: q.id, _bg: q.pre ? true : q.soft ? false : 'now', _tag: k }), true, vod ? 7 * 864e5 : 864e5);
+    if (!q.pre && !q.soft) { promoteApi(k); return pr; }
+    if (q.soft) { pr.catch(() => {}); return (await Promise.race([pr.catch(() => null), new Promise(r => setTimeout(() => r(null), 4000))])) || { pending: 1 }; }
+    pr.catch(() => {});
+    return (await Promise.race([pr.catch(() => null), new Promise(r => setTimeout(() => r(null), 30))])) || { pending: 1 };
+  }
   if (p === '/api/sport') return sportToday();
   if (p === '/api/conns') return connTotals().catch(() => ({ active: -1, max: 0 }));
   if (p === '/api/learned') return learnView();
@@ -246,7 +325,9 @@ async function route(url, init) {
   if (p === '/api/epgnow') return epgNow(String(q.ids || '').split(',').filter(x => /^\d+$/.test(x)));
   if (p === '/api/extra') return titleExtra(q.type === 'series' ? 'series' : 'vod', q.name || '').catch(() => ({ imdb: 0, similar: [] }));
   if (p === '/api/epg') {
-    const j = await cached('epg:' + q.id, () => api({ action: 'get_short_epg', stream_id: q.id, limit: 3, _bg: 'now' }), false, 5 * 60e3);
+    const pe = cached('epg:' + q.id, () => api({ action: 'get_short_epg', stream_id: q.id, limit: 3, _bg: 'now', _tag: 'epg:' + q.id }), false, 5 * 60e3);
+    promoteApi('epg:' + q.id); pe.catch(() => {});
+    const j = (await Promise.race([pe.catch(() => null), new Promise(r => setTimeout(() => r(null), 5000))])) || {};
     return (j.epg_listings || []).map(e => ({ t: decodeB64(e.title), d: decodeB64(e.description), s: Number(e.start_timestamp), e: Number(e.stop_timestamp) }));
   }
   throw new HttpError(404, 'Onbekend: ' + p);
@@ -273,6 +354,10 @@ const urlAcc = new Map();
 const urlHold = new Map();
 async function pickURL(p, vod, avoid) {
   if (braked()) return null; // noodrem: even niets naar de aanbieder
+  // Een telefoon speelt één ding tegelijk: wat hiervoor speelde is nu echt gestopt. Meteen vrijgeven (telt daarna als
+  // "net gestopt" en mag vervangen worden), anders zei hij bij snel een andere film kiezen "alle schermen bezet"
+  for (const u of [...urlHold.keys()]) releaseURL(u, 0);
+  for (const [k, h] of relLater) { relLater.delete(k); h(); }
   const r = await streamURL(p, { sticky: vod ? STICKY_VOD : STICKY_LIVE, avoid });
   if (r.full) return null; // alles bezet: niet proberen
   if (r.fresh) try { await connGate(); } catch { return null; }
@@ -280,7 +365,17 @@ async function pickURL(p, vod, avoid) {
   if (!urlHold.has(r.url)) urlHold.set(r.url, holdConn(r.acc, 0, lingerFor(p)));
   return r.url;
 }
-function releaseURL(url, ms) { const h = urlHold.get(url); if (!h) return; urlHold.delete(url); if (ms === 0) h(); else setTimeout(h, ms == null ? 1000 : ms); }
+const relLater = new Map(); // gestopt, maar nog even als bezet geteld
+function releaseURL(url, ms) {
+  const h = urlHold.get(url); if (!h) return; urlHold.delete(url);
+  if (ms === 0) return h();
+  const k = {}; relLater.set(k, h); setTimeout(() => { if (relLater.delete(k)) h(); }, ms == null ? 1000 : ms);
+}
+// Telefoon: strengere grenzen dan de pc (een verse telefoon zonder lessen vroeg vroeger 24 vragen in 17 s)
+function phoneLimits(T) {
+  T.apiGap = Math.max(T.apiGap, 1500); T.nowGap = 400;
+  T.perMin = Math.min(T.perMin, 16); T.bgPerMin = Math.min(T.bgPerMin, 8); T.per10 = 5;
+}
 loadLearned();
 window.TVBackend = {
   direct: () => cfg ? { base: accBase(catalogAcc()), creds: accCreds(catalogAcc()) } : null,

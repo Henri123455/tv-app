@@ -55,6 +55,16 @@ VLC?.addListener('zap', d => cur?.zap?.(Number(d?.dir) || 1));
 VLC?.addListener('reload', d => { const c = cur; cur = null; c?.reload?.(Number(d?.currentTime) || 0); });
 VLC?.addListener('progress', d => cur?.progress?.(Number(d?.currentTime) || 0, Number(d?.duration) || 0));
 
+// Regel onder de zendernaam in de speler (zoals op de pc): wat er nu op is
+async function liveInfo(id) {
+  try {
+    const e = await api('/api/epg?id=' + id), now = Date.now();
+    const cur = (e || []).find(x => x.s * 1000 <= now && x.e * 1000 > now);
+    if (!cur) return;
+    const t = d => new Date(d * 1000).toLocaleTimeString('nl-NL', { hour: '2-digit', minute: '2-digit' });
+    VLC?.setInfo?.({ sub: 'Nu: ' + cur.t + ' · ' + t(cur.s) + '–' + t(cur.e) }).catch(() => {});
+  } catch {}
+}
 // Een live .ts-stream kan alleen VLC; Apple's speler krijgt dezelfde zender als .m3u8
 const forApple = o => ({ ...o, url: o.url.replace(/\.ts$/, '.m3u8') });
 async function withVLC(o) {

@@ -9,7 +9,7 @@ const NATIVE = !!(window.Capacitor && window.Capacitor.isNativePlatform && windo
 if (!NATIVE && !/[?&]app\b/.test(location.search)) return;
 
 const TTL = 30 * 60 * 1000;
-const LIST_TTL = 3600e3; // elk uur kijken of er nieuwe films/series zijn
+const LIST_TTL = 12 * 3600e3; // twee keer per dag kijken of er nieuwe films/series zijn (vroeger elk uur: dan gingen er steeds ~60 lijsten opnieuw de deur uit)
 const realFetch = window.fetch.bind(window); // in de app: native (geen CORS- of http-blokkade)
 
 // Opslag: kleine dingen in localStorage, grote lijsten in IndexedDB
@@ -50,22 +50,24 @@ function apiURL(params, c = catalogAcc()) {
 
 // Cache: geheugen + IndexedDB; verouderd wordt op de achtergrond ververst (je wacht er nooit op)
 const cache = new Map();
+// Lege film-info ("info": []) geeft de aanbieder soms als het druk is: niet bewaren, na 10 min opnieuw proberen
+const weakInfo = (key, v) => /^vi:/.test(key) && (!v || !v.info || Array.isArray(v.info));
 function cached(key, fn, disk = false, ttl = TTL) {
   const dkey = () => (cfg ? cfg.username : '') + '|' + key;
   const refresh = hit => {
     if (hit.busy) return; hit.busy = true;
-    fn().then(v => { cache.set(key, { t: Date.now(), p: Promise.resolve(v) }); if (disk) idb.set(dkey(), { t: Date.now(), v }); }).catch(() => { hit.busy = false; });
+    fn().then(v => { const w = weakInfo(key, v); cache.set(key, { t: Date.now(), p: Promise.resolve(v), weak: w }); if (disk && !w) idb.set(dkey(), { t: Date.now(), v }); }).catch(() => { hit.busy = false; });
   };
   const hit = cache.get(key);
-  if (hit) { if (Date.now() - hit.t > ttl && !hit.queued) { hit.queued = true; scheduleRefresh(key, () => refresh(hit)); } return hit.p; }
+  if (hit) { if (Date.now() - hit.t > (hit.weak ? 10 * 60e3 : ttl) && !hit.queued) { hit.queued = true; scheduleRefresh(key, () => refresh(hit)); } return hit.p; }
   const entry = { t: Date.now(), p: null };
   entry.p = (async () => {
     if (disk) {
       const d = await idb.get(dkey());
-      if (d) { entry.t = d.t; if (Date.now() - d.t > ttl && !entry.queued) { entry.queued = true; scheduleRefresh(key, () => refresh(entry)); } return d.v; }
+      if (d && !weakInfo(key, d.v)) { entry.t = d.t; if (Date.now() - d.t > ttl && !entry.queued) { entry.queued = true; scheduleRefresh(key, () => refresh(entry)); } return d.v; }
     }
     const v = await fn();
-    if (disk) idb.set(dkey(), { t: Date.now(), v });
+    if (weakInfo(key, v)) entry.weak = true; else if (disk) idb.set(dkey(), { t: Date.now(), v });
     return v;
   })();
   cache.set(key, entry);
@@ -85,19 +87,20 @@ async function api(params) {
   for (let attempt = 0; ; attempt++) {
     // Eerst de rem (rustig aan bij de aanbieder, anders blokkeert hij je adres; _bg = achtergrondwerk, mag wachten),
     // pas daarna een plekje in de rij. Zo staat wat jij aantikt nooit achter achtergrondwerk te wachten.
-    await apiGate(params._bg === 'now' ? 'now' : !!params._bg);
+    await apiGate(params._bg === 'now' ? 'now' : !!params._bg, params._tag);
     try {
       // Wat jij aantikt hoeft niet te wachten op een vrij plekje (grote lijsten kunnen die lang bezet houden)
-      const run = params._bg === 'now' ? (fn => fn()) : limited;
+      const run = params._bg === 'now' || params._tag ? (fn => fn()) : limited;
       return await run(async () => {
-        const r = await realFetch(apiURL(params), { signal: AbortSignal.timeout(!params.category_id && /streams$|^get_series$/.test(params.action || '') ? 120000 : 30000) });
+        const r = await realFetch(apiURL(params), { signal: AbortSignal.timeout(!params.category_id && /streams$|^get_series$/.test(params.action || '') ? 120000 : params._bg === 'now' ? 10000 : 30000) });
         noteHealth(true);
         if (!r.ok) throw new Error('API ' + r.status);
         return r.json();
       });
     } catch (e) {
       if (e?.name === 'TypeError' || /fetch failed|timeout|abort/i.test(String(e?.message || e))) noteHealth(false);
-      if (attempt >= 1) throw e;
+      // Wat jij aantikt: geen antwoord = niet nog eens proberen (anders sta je een minuut naar een laadscherm te kijken)
+      if (attempt >= 1 || (params._bg === 'now' && /timeout|abort|fetch failed/i.test(String(e?.message || e?.name || e)))) throw e;
       await new Promise(r => setTimeout(r, 3000));
     }
   }
@@ -134,7 +137,8 @@ const titleKey = n => fold(n).replace(/\[[^\]]*\]/g, '').replace(/\b(hq|qhd|4k|u
 async function categories(type) {
   const action = { live: 'get_live_categories', vod: 'get_vod_categories', series: 'get_series_categories' }[type];
   return cached('cat:' + type, async () => {
-    const raw = await api({ action });
+    // Klein en nodig voor elk scherm: voorrang (anders wachtte Series achter tientallen filmlijsten)
+    const raw = await api({ action, _bg: 'now' });
     const list = raw.map((c, i) => ({ id: String(c.category_id), name: cleanName(c.category_name), code: countryOf(c.category_name), order: i }));
     list.forEach(c => { if (c.code === 'NED' || c.code === 'HOL') c.code = 'NL'; });
     return list.sort((a, b) => (b.code === 'NL') - (a.code === 'NL') || a.order - b.order);
@@ -382,11 +386,15 @@ function seriesYear(info, name) {
   const i = Array.isArray(info?.info) ? {} : info?.info || {};
   return Math.max(air, nameYear(name)) || yearIn(i.releaseDate || i.release_date) || 0;
 }
+// Groepsvragen (jaartallen, plaatjes, gids op de kaarten) hooguit ~2 s laten wachten: wat dan nog niet binnen is,
+// komt op de achtergrond binnen en vraagt de app later nog eens. Anders houden ze de (maar 6) verbindingen van de
+// browser minutenlang bezet (achtergrondwerk mag maar ~20 per minuut) en blijft alles laden, ook Instellingen.
+const soon = (p, ms = 2000) => Promise.race([p, new Promise(r => setTimeout(r, ms))]);
 async function seriesYears(ids, names = {}) {
   const out = {};
-  await Promise.all(ids.slice(0, 16).map(async id => {
-    try { out[id] = seriesYear(await cached('si:' + id, () => api({ action: 'get_series_info', series_id: id, _bg: 1 }), true), names[id]); } catch {}
-  }));
+  await soon(Promise.all(ids.slice(0, 16).map(async id => {
+    try { out[id] = seriesYear(await cached('si:' + id, () => api({ action: 'get_series_info', series_id: id, _bg: 1, _tag: 'si:' + id }), true), names[id]); } catch { out[id] = 0; }
+  })));
   return out;
 }
 
@@ -427,12 +435,12 @@ async function titleExtra(type, name) {
 const artNames = s => { try { const o = JSON.parse(s || '{}'); return o && typeof o === 'object' ? o : {}; } catch { return {}; } };
 async function artFor(type, ids, names = {}) {
   const out = {};
-  await Promise.all(ids.slice(0, 24).map(async id => {
+  await soon(Promise.all(ids.slice(0, 24).map(async id => {
     try {
       out[id] = await cached(`art3:${type}:${id}`, async () => {
         const j = type === 'vod'
-          ? await cached('vi:' + id, () => api({ action: 'get_vod_info', vod_id: id, _bg: 1 }), true)
-          : await cached('si:' + id, () => api({ action: 'get_series_info', series_id: id, _bg: 1 }), true);
+          ? await cached('vi:' + id, () => api({ action: 'get_vod_info', vod_id: id, _bg: 1, _tag: 'vi:' + id }), true)
+          : await cached('si:' + id, () => api({ action: 'get_series_info', series_id: id, _bg: 1, _tag: 'si:' + id }), true);
         const i = Array.isArray(j.info) ? {} : j.info || {};
         const tries = [...new Set((type === 'vod' ? [i.movie_image, i.cover_big] : [i.cover]).map(fixIcon).filter(Boolean))];
         for (const u of tries) if (await imageOk(u)) return u;
@@ -443,7 +451,7 @@ async function artFor(type, ids, names = {}) {
         return '';
       }, true, 7 * 864e5);
     } catch { out[id] = ''; }
-  }));
+  })));
   return out;
 }
 
@@ -525,14 +533,16 @@ async function subtitleList(type, name, year, tmdb, season, episode) {
 // ---------- Nu op tv: per zender wat er nu is en wat er hierna komt (voor de kaarten bij Live TV) ----------
 async function epgNow(ids) {
   const out = {};
-  await Promise.all(ids.slice(0, 24).map(async id => {
+  let late = true;
+  await soon(Promise.all(ids.slice(0, 24).map(async id => {
     try {
-      const j = await cached('epg:' + id, () => api({ action: 'get_short_epg', stream_id: id, limit: 4, _bg: 1 }));
+      const j = await cached('epg:' + id, () => api({ action: 'get_short_epg', stream_id: id, limit: 4, _bg: 1, _tag: 'epg:' + id }));
       const l = (j.epg_listings || []).map(e => ({ t: decodeB64(e.title), s: Number(e.start_timestamp), e: Number(e.stop_timestamp) }));
       const now = Date.now() / 1000, i = l.findIndex(x => x.s <= now && x.e > now);
       if (i >= 0) out[id] = { t: l[i].t, s: l[i].s, e: l[i].e, n: l.slice(i + 1).find(x => x.t && x.t !== l[i].t)?.t || '' };
     } catch {}
-  }));
+  })).then(() => { late = false; }));
+  if (late) out._late = 1; // niet alles binnen: de app vraagt de rest later nog eens
   return out;
 }
 
@@ -915,18 +925,44 @@ const accOpen = new Map(); // account → aantal eigen verbindingen (open, of ne
 // lingerMs = hoe lang de aanbieder dit soort verbinding na het stoppen nog meetelt (live ~3 s, film ~5 min)
 function holdConn(a, holdMs = 4000, lingerMs = 6 * 60e3) {
   if (!a) return () => {};
-  const k = accId(a); accOpen.set(k, (accOpen.get(k) || 0) + 1); connDirty();
+  const k = accId(a); accOpen.set(k, (accOpen.get(k) || 0) + 1); connDirty(); saveOwn();
   let done = false;
-  const free = () => { accOpen.set(k, Math.max(0, (accOpen.get(k) || 1) - 1)); recentOwn.set(k, [...(recentOwn.get(k) || []).filter(u => u > Date.now()), Date.now() + lingerMs]); fullUntil = 0; connDirty(); };
+  const free = () => { accOpen.set(k, Math.max(0, (accOpen.get(k) || 1) - 1)); addOwnLinger(k, lingerMs); fullUntil = 0; connDirty(); };
   // holdMs 0 = meteen vrij (zelfde apparaat start iets anders: dan direct hetzelfde account weer gebruiken)
   return () => { if (done) return; done = true; if (holdMs > 0) setTimeout(free, holdMs); else free(); };
 }
 const ownOpen = a => accOpen.get(accId(a)) || 0;
 // Net zelf gestopt? De aanbieder telt die verbinding soms nog minuten mee. Voor dit apparaat is dat scherm gewoon vrij:
 // een nieuwe stream op hetzelfde account vervangt de oude (de aanbieder gooit de oudste eruit). Dus nooit "vol" door jezelf.
-const recentOwn = new Map();
-const ownLinger = a => (recentOwn.get(accId(a)) || []).filter(u => u > Date.now()).length;
-const ownLingerUntil = a => Math.max(0, ...(recentOwn.get(accId(a)) || []).filter(u => u > Date.now() + 20000));
+// Per eigen (gestopte) sessie: u = tot wanneer hij voor het kiezen van een account meetelt, s = tot wanneer de
+// schermenteller hem als "van jezelf" ziet. De aanbieder houdt een film na veel doorspoelen soms ~15 min vast;
+// zonder die ruimere marge stond er "2 schermen in gebruik" terwijl alleen jij keek (Henri, 2026-12-13).
+// Ook na een herstart van de app onthouden (data/eigen.json): anders zag de nieuwe server jouw film van net als
+// 'iemand anders', zei 'vol' en pakte hij het tweede account erbij (= echt 2 schermen bij de aanbieder).
+const OWN_FILE = path.join(DATA, 'eigen.json');
+const recentOwn = new Map(Object.entries(readJSON(OWN_FILE, {})).map(([k, l]) => [k, (Array.isArray(l) ? l : []).filter(e => e && e.s > Date.now())]));
+let ownSaveT = null;
+function saveOwn() {
+  if (ownSaveT) return;
+  ownSaveT = setTimeout(() => {
+    ownSaveT = null;
+    const now = Date.now(), out = {};
+    for (const [k, l] of recentOwn) { const v = l.filter(e => e.s > now); if (v.length) out[k] = v; }
+    // Wat nu open staat telt na een herstart als 'net gestopt' (film-marge: we weten niet wat het was)
+    for (const [k, n] of accOpen) for (let i = 0; i < n; i++) (out[k] ||= []).push({ u: now + 6 * 60e3, s: now + 16 * 60e3 });
+    try { writeJSON(OWN_FILE, out); } catch {}
+  }, 1000);
+}
+setInterval(() => { for (const n of accOpen.values()) if (n > 0) return saveOwn(); }, 30000);
+const showFor = ms => ms >= 5 * 60e3 ? 16 * 60e3 : ms >= 60000 ? 3 * 60e3 : 30000;
+function addOwnLinger(k, ms) {
+  const now = Date.now();
+  recentOwn.set(k, [...(recentOwn.get(k) || []).filter(e => e.s > now), { u: now + ms, s: now + showFor(ms) }].slice(-8));
+  saveOwn();
+}
+const ownLinger = a => (recentOwn.get(accId(a)) || []).filter(e => e.u > Date.now()).length;
+const ownLingerShow = a => (recentOwn.get(accId(a)) || []).filter(e => e.s > Date.now()).length;
+const ownLingerUntil = a => Math.max(0, ...(recentOwn.get(accId(a)) || []).map(e => e.u).filter(u => u > Date.now() + 20000));
 // Hoe lang de aanbieder een gestopte verbinding nog meetelt (gemeten): live .ts ~3 s, afspeellijsten ~1 min, films ~5 min
 const lingerFor = p => /^live\/.*\.ts$/.test(p) ? 8000 : /^(movie|series)\//.test(p) ? 6 * 60e3 : 90000;
 // ---- Lijsten verversen op een rustig moment ----
@@ -989,17 +1025,25 @@ function applyLevels() {
   const L = c => Math.min(3, learned.levels[c] || 0), at = (c, arr) => arr[L(c)];
   Object.assign(T, {
     brakeHits: at('weigeringen', [3, 2, 2, 1]), brakeMin: at('weigeringen', [3, 5, 8, 12]),
-    apiGap: at('vragen', [700, 1000, 1500, 2000]), bgPerMin: at('vragen', [30, 20, 12, 8]),
+    apiGap: at('vragen', [700, 1000, 1500, 2000]), bgPerMin: at('vragen', [30, 20, 12, 8]), perMin: at('vragen', [24, 18, 14, 10]),
     openGap: Math.max(at('zappen', [1200, 2000, 3000, 4000]), at('schermen', [1200, 1500, 2000, 3000])),
     openPerMin: at('zappen', [20, 12, 8, 6]),
     holdLive: at('schermen', [1000, 2000, 3000, 4000]), holdFilm: at('schermen', [20000, 40000, 60000, 90000]),
     busyMs: at('schermen', [60000, 120000, 180000, 300000]),
     infoAge: at('accounts', [30000, 60000, 120000, 300000]),
   });
+  // De telefoon-app legt hier zijn eigen (strengere) grenzen op; op de pc bestaat deze functie niet
+  if (typeof phoneLimits === 'function') phoneLimits(T);
 }
 function loadLearned() {
   const d = readJSON(LEARN_FILE, null);
   if (d && typeof d === 'object') { learned.levels = d.levels || {}; learned.lessons = d.lessons || []; }
+  // Oude lessen zonder enige aanwijzing (alles 0, "waarschijnlijk iets anders") maakten de app vroeger toch strenger.
+  // Die niveaus terugdraaien: alleen lessen met echte metingen tellen.
+  for (const c of Object.keys(learned.levels)) {
+    const real = learned.lessons.filter(l => (l.causes || []).includes(c) && Object.values(l.m || {}).some(v => v > 1)).length;
+    if (real < learned.levels[c]) { learned.levels[c] = real; if (!real) delete learned.levels[c]; }
+  }
   applyLevels();
 }
 applyLevels();
@@ -1032,7 +1076,13 @@ function learnFromBan(since) {
   const top = Object.keys(score).sort((a, b) => score[b] - score[a])[0];
   // Niets duidelijk te veel van deze app zelf? Dan waarschijnlijk een ander apparaat of andere app op hetzelfde
   // account (die gooien elkaar eruit): dat valt onder schermen.
-  if (!causes.length) causes = [score[top] >= 0.3 ? top : 'schermen'];
+  // Niets duidelijk te veel van deze app zelf? Dan lag het aan iets anders (ander apparaat, storing bij de aanbieder):
+  // noteren, maar de app NIET strenger maken (dat maakte starten en kijken alleen maar trager, 2026-12-08)
+  if (!causes.length && score[top] >= 0.3) causes = [top];
+  if (!causes.length) {
+    learned.lessons.unshift({ t: since, causes: [], m, text: 'Geen duidelijke oorzaak in deze app (waarschijnlijk een ander apparaat of een storing bij de aanbieder).', fix: 'Niets veranderd.' });
+    learned.lessons = learned.lessons.slice(0, 20); writeJSON(LEARN_FILE, learned); return;
+  }
   for (const c of causes) learned.levels[c] = Math.min(3, (learned.levels[c] || 0) + 1);
   const atMax = causes.filter(c => learned.levels[c] >= 3);
   learned.lessons.unshift({ t: since, causes, m,
@@ -1072,7 +1122,10 @@ function learnView() { return { levels: learned.levels, lessons: learned.lessons
 // verlopen adres, verkeerde inlog, geen antwoord). Daarom: weigert de aanbieder 3 keer binnen een minuut, dan gaat er
 // een paar minuten NIETS meer naar de aanbieder (geen lijsten, geen streams, geen controles). Wat al in de app staat
 // blijft gewoon werken. Gebeurt het binnen een half uur weer, dan duurt de pauze steeds langer (3, 6, 12, 24 min).
-const brake = { hits: [], until: 0, level: 0, lastTrip: 0, why: '' };
+// Onthouden over een herstart heen (2026-12-13): anders vroeg elke herstart van de app meteen weer van alles aan een
+// aanbieder die net blokkeerde, en dat verlengde de blokkade
+const BRAKE_FILE = path.join(DATA, 'noodrem.json');
+const brake = { hits: [], until: 0, level: 0, lastTrip: 0, why: '', ...(({ until, level, lastTrip, why }) => ({ until: Number(until) || 0, level: Number(level) || 0, lastTrip: Number(lastTrip) || 0, why: String(why || '') }))(readJSON(BRAKE_FILE, {}) || {}) };
 const BRAKE_WIN = 60000;
 function noteReject(why) {
   const now = Date.now();
@@ -1082,6 +1135,7 @@ function noteReject(why) {
   brake.level = now - brake.lastTrip < 30 * 60e3 ? Math.min(brake.level + 1, 3) : 0;
   brake.lastTrip = now; brake.hits = []; brake.why = String(why || '');
   brake.until = now + T.brakeMin * 60e3 * 2 ** brake.level;
+  try { writeJSON(BRAKE_FILE, { until: brake.until, level: brake.level, lastTrip: brake.lastTrip, why: brake.why }); } catch {}
   try { console.log('[noodrem] ' + brake.why + ' -> pauze tot ' + new Date(brake.until).toLocaleTimeString('nl-NL')); } catch {}
 }
 const braked = () => Date.now() < brake.until;
@@ -1095,30 +1149,58 @@ const isReject = st => st === 401 || st === 403 || st === 429 || st === 509 || s
 // (een film openen, de gids in de speler) gaat altijd voor.
 // Drie rijen: "nu" (wat jij aantikt: film/serie openen, gids in de speler, schermen) gaat altijd eerst,
 // dan gewone lijsten, dan achtergrondwerk.
-const apiQ = { now: [], fg: [], bg: [], last: 0, bgTimes: [], timer: null };
-function apiGate(bg) {
+const apiQ = { now: [], fg: [], bg: [], last: 0, bgTimes: [], allTimes: [], timer: null };
+function apiGate(bg, tag) {
   return new Promise((res, rej) => {
     if (braked()) return rej(brakeErr());
     const q = bg === 'now' ? apiQ.now : bg ? apiQ.bg : apiQ.fg;
-    q.push({ res, rej });
+    q.push({ res, rej, tag });
+    // Wacht de rij op een lange pauze (minuutgrens) en komt er iets wat jij aantikt? Niet laten wachten.
+    if (bg !== true && bg !== 1 && apiQ.timer && apiQ.long) { clearTimeout(apiQ.timer); apiQ.timer = null; }
     // Te veel achtergrondwerk in de rij (snel scrollen)? De oudste vragen laten vallen: die kaarten zijn al uit beeld
     while (apiQ.bg.length > 40) apiQ.bg.shift().rej(new Error('te druk'));
     pumpApi();
   });
 }
+// Wat al klaarstond (bijv. info die alvast werd opgehaald toen je muis over een film ging) en nu echt wordt
+// geopend: naar voren, zodat je er niet op wacht.
+function promoteApi(tag) {
+  for (const q of [apiQ.bg, apiQ.fg]) {
+    const i = q.findIndex(e => e.tag === tag);
+    if (i < 0) continue;
+    apiQ.now.unshift(q.splice(i, 1)[0]);
+    if (apiQ.timer && apiQ.long) { clearTimeout(apiQ.timer); apiQ.timer = null; }
+    return pumpApi();
+  }
+}
 function pumpApi() {
   if (apiQ.timer) return;
+  apiQ.long = false;
   const now = Date.now();
   apiQ.bgTimes = apiQ.bgTimes.filter(t => now - t < 60000);
-  const canBg = apiQ.bgTimes.length < T.bgPerMin;
-  if (!apiQ.now.length && !apiQ.fg.length && !(canBg && apiQ.bg.length)) {
-    if (apiQ.bg.length) apiQ.timer = setTimeout(() => { apiQ.timer = null; pumpApi(); }, 60000 - (now - apiQ.bgTimes[0]) + 10);
+  // Gemeten 2026-12-05: bij het opstarten zonder bewaarde lijsten gingen er 38 vragen in een minuut uit en blokkeerde
+  // de aanbieder je adres. Nu in totaal hooguit T.perMin per minuut; wat jij aantikt ("nu") gaat altijd voor.
+  apiQ.allTimes = apiQ.allTimes.filter(t => now - t < 60000);
+  // Nooit veel vragen vlak na elkaar (2026-12-13: 24 vragen in 17 s = geblokkeerd): hooguit T.per10 per 10 s,
+  // wat jij aantikt mag er 2 meer
+  const in10 = apiQ.allTimes.filter(t => now - t < 10000);
+  if (T.per10 && in10.length >= T.per10 + (apiQ.now.length ? 2 : 0)) { apiQ.timer = setTimeout(() => { apiQ.timer = null; pumpApi(); }, 10000 - (now - in10[0]) + 20); return; }
+  const canAll = apiQ.allTimes.length < T.perMin;
+  const canBg = apiQ.allTimes.length < T.perMin - 6 && apiQ.bgTimes.length < T.bgPerMin;
+  if (!apiQ.now.length && !(canAll && apiQ.fg.length) && !(canBg && apiQ.bg.length)) {
+    if (apiQ.bg.length || apiQ.fg.length) {
+      const oldest = !canAll ? apiQ.allTimes[0] : apiQ.bgTimes[0];
+      apiQ.long = true;
+      apiQ.timer = setTimeout(() => { apiQ.timer = null; pumpApi(); }, Math.max(50, 60000 - (now - oldest) + 10));
+    }
     return;
   }
-  const wait = Math.max(0, apiQ.last + T.apiGap - now);
+  const wait = Math.max(0, apiQ.last + (apiQ.now.length && T.nowGap ? Math.min(T.nowGap, T.apiGap) : T.apiGap) - now);
   apiQ.timer = setTimeout(() => {
     apiQ.timer = null; apiQ.last = Date.now();
-    const next = apiQ.now.shift() || apiQ.fg.shift() || (apiQ.bgTimes.push(Date.now()), apiQ.bg.shift());
+    const t = Date.now(), all = apiQ.allTimes.filter(x => t - x < 60000).length < T.perMin;
+    const next = apiQ.now.shift() || (all && apiQ.fg.shift()) || (apiQ.bg.length && apiQ.allTimes.filter(x => t - x < 60000).length < T.perMin - 6 && apiQ.bgTimes.filter(x => t - x < 60000).length < T.bgPerMin ? (apiQ.bgTimes.push(t), apiQ.bg.shift()) : null);
+    if (next) apiQ.allTimes.push(t);
     if (braked()) next?.rej(brakeErr()); else next?.res();
     pumpApi();
   }, wait);
@@ -1133,8 +1215,10 @@ async function connGate() {
   plog('open');
   const wait = Math.max(0, gate.last + T.openGap - now);
   gate.last = now + wait; gate.times.push(now + wait);
+  // Telt mee in de vragen per minuut: dan wijkt het achtergrondwerk (lijsten, posters) als je snel zapt
+  if (T.per10) apiQ.allTimes.push(now + wait);
   if (wait) await new Promise(r => setTimeout(r, wait));
-  await apiGate(false); // ook meetellen in de algemene rem
+  // (vroeger ook nog in de API-rij wachten: kostte ~1,5 s per start, terwijl een stream naar een andere server gaat)
 }
 // Welk account nu? Primair als daar niemand op kijkt; kijkt daar iemand, dan het account waar niemand op kijkt;
 // anders het account met de meeste plek. Verlopen accounts en accounts die net "vol" zeiden worden overgeslagen.
@@ -1154,7 +1238,10 @@ async function pickAccount(avoid) {
     if (accId(a) === accId(avoid) || (accBusy.get(accId(a)) || 0) > Date.now()) continue;
     first ||= a;
     if (ownOpen(a) >= knownMax(a)) continue; // zelf vol: niet vragen
-    const u = await accInfo(a);
+    const hit = accInfos.get(accId(a));
+    const quick = hit?.last && hit.done && Date.now() - hit.t < 180000 && accValid(hit.last);
+    const u = quick ? hit.last : await accInfo(a);
+    if (quick && Date.now() - hit.t > T.infoAge) accInfo(a).catch(() => {});
     if (order.length > 1 && !accValid(u)) continue;
     const max = Number(u?.max_connections) || 1, used = Math.max(Math.max(0, (Number(u?.active_cons) || 0) - ownLinger(a)), ownOpen(a));
     if (used < max) return { a, full: false };
@@ -1205,6 +1292,7 @@ async function accountsView() {
 //  - primair account: eens per minuut, en ~5 s na een eigen start/stop een keer extra (hooguit elke 15 s);
 //  - tweede account: elke 3 minuten, of elke 2 minuten als het primaire vol zit of er laatst iemand anders op keek.
 const connSeen = { dirty: 0 };
+const othersSeen = new Map(); // account → sinds welke meting de aanbieder er iemand anders op telt
 function connDirty() { connSeen.dirty = Date.now(); }
 async function connDetail() {
   const order = accOrder(); if (!order.length) return { active: -1, max: 0 };
@@ -1215,8 +1303,13 @@ async function connDetail() {
   if (!u0 || !accValid(u0)) return { active: -1, max: 0 };
   const view = (a, u) => {
     const prov = u ? Number(u.active_cons) || 0 : null, max = Number(u?.max_connections) || knownMax(a);
-    const own = ownOpen(a), lin = ownLinger(a), others = prov == null ? 0 : Math.max(0, prov - own - lin);
-    const t = info(a)?.t || 0;
+    const own = ownOpen(a), lin = ownLingerShow(a), t = info(a)?.t || 0;
+    // Iemand anders pas tonen als de aanbieder hem twee keer na elkaar telt (minstens 20 s ertussen): de aanbieder
+    // telt een eigen verbinding soms even dubbel (net gestart, doorgespoeld, nieuw film-adres)
+    const raw = prov == null ? 0 : Math.max(0, prov - own - lin), kk = accId(a), seen = othersSeen.get(kk);
+    if (!raw) othersSeen.delete(kk); else if (!seen) othersSeen.set(kk, { t0: t });
+    // Speelt dit apparaat zelf niets af (en net ook niet), dan kan er niets dubbel geteld zijn: meteen tonen
+    const others = raw && (own + lin === 0 || (seen && t - seen.t0 >= 20000)) ? raw : 0;
     return { k: order.indexOf(a), name: a.name || a.username, max, own, others, linger: ownLingerUntil(a), known: prov != null, age: t ? Math.round((now - t) / 1000) : null };
   };
   const list = [view(p0, u0)];
@@ -1224,7 +1317,7 @@ async function connDetail() {
   for (const a of order.slice(1)) {
     const last = info(a)?.last;
     if (last && !accValid(last)) continue;
-    const prev = last ? Math.max(0, (Number(last.active_cons) || 0) - ownOpen(a) - ownLinger(a)) : 0;
+    const prev = last ? Math.max(0, (Number(last.active_cons) || 0) - ownOpen(a) - ownLingerShow(a)) : 0;
     // Primair vol of laatst iemand anders op dit account: elke 2 min kijken; anders elke 3 min (zuinig, maar nooit blind)
     const u = await accInfo(a, primaryFull || prev > 0 ? 120000 : 180000);
     list.push(view(a, u));
@@ -1326,10 +1419,38 @@ const fullReady = {}, fullLoading = {};
 function loadFull(type) {
   return fullLoading[type] ||= fetchList(type).then(l => (fullReady[type] = l)).catch(e => { delete fullLoading[type]; throw e; });
 }
+// Niet wachten tot alle ~40 categorieën binnen zijn (bij de eerste start duurde dat minuten, want de aanbieder mag
+// maar rustig gevraagd worden): wat er al is meteen tonen, de rest komt op de achtergrond binnen.
+const nlGot = { vod: new Map(), series: new Map() }, nlAll = {};
+// Eigen rij voor categorielijsten: hooguit 2 tegelijk onderweg, en het scherm dat je nu opent gaat voor
+const catQ = []; let catBusy = 0;
+function pumpCat() {
+  while (catBusy < 2 && catQ.length) {
+    const j = catQ.shift(); catBusy++;
+    fetchList(j.type, j.id).then(j.res, () => j.res([])).finally(() => { catBusy--; pumpCat(); });
+  }
+}
+function queueCat(type, id) {
+  if (cache.has(`l6:${type}:${id}`)) return fetchList(type, id).catch(() => []);
+  const had = catQ.find(j => j.type === type && j.id === id);
+  if (had) return had.p;
+  const j = { type, id }; j.p = new Promise(res => { j.res = res; }); catQ.push(j); pumpCat(); return j.p;
+}
+const preferCats = type => { const mine = catQ.filter(j => j.type === type), rest = catQ.filter(j => j.type !== type); catQ.length = 0; catQ.push(...mine, ...rest); };
 async function nlItems(type) {
-  const cats = await categories(type);
-  const parts = await Promise.all(cats.filter(c => c.code === 'NL').map(c => fetchList(type, c.id)));
-  return concatStable('nl:' + type, parts);
+  // Kinder-categorieën als laatste ophalen (die rijen staan onderaan; de rest zie je eerst)
+  const cats = (await categories(type)).filter(c => c.code === 'NL').map((c, i) => [KIDS_CAT.test(plain(c.name).toUpperCase()) ? 1 : 0, i, c]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(e => e[2]);
+  const got = nlGot[type];
+  const ps = cats.map(c => queueCat(type, c.id).then(l => { got.set(c.id, l); return l; }));
+  preferCats(type);
+  // Melden dat alles binnen is: alleen als er eerst iets ontbrak (één keer), anders zou de app blijven herladen
+  const missing = got.size < cats.length;
+  const all = nlAll[type] ||= Promise.all(ps).then(() => { if (missing) window.dispatchEvent(new Event('tv:lists')); });
+  const t0 = Date.now();
+  // Is er al iets? Dan meteen dat tonen. Anders wachten op de eerste twee categorieën (hooguit 6 s)
+  while (got.size < Math.min(2, cats.length) && Date.now() - t0 < 6000) await Promise.race([all, new Promise(r => setTimeout(r, 120))]);
+  if (got.size >= cats.length) delete nlAll[type];
+  return concatStable('nl:' + type, cats.map(c => got.get(c.id)).filter(Boolean));
 }
 async function list(type, cat) {
   if (type === 'live') return fetchList('live', cat);
@@ -1341,15 +1462,56 @@ async function list(type, cat) {
 }
 
 // Alleen de gevraagde categorieën ophalen (bijv. de kinder-categorieën), niet alles
+// (niet wachten op wat nog niet binnen is: dan eerst zonder, bij de volgende keer met)
 async function listCats(type, ids) {
-  const parts = await Promise.all([...ids].map(id => fetchList(type, id).catch(() => [])));
-  return concatStable(`cats:${type}:${[...ids].join(',')}`, parts);
+  await nlItems(type);
+  const got = nlGot[type] || new Map();
+  return concatStable(`cats:${type}:${[...ids].join(',')}`, [...ids].map(id => got.get(id)).filter(Boolean));
 }
 
 // Profielen, lijstjes en verder kijken: op de telefoon zelf
 const COLORS = ['#ff375f', '#0a84ff', '#30d158', '#ff9f0a', '#bf5af2', '#64d2ff', '#ffd60a', '#ac8e68'];
 const profiles = () => readJSON('profiles', []);
 const profData = id => readJSON('prof:' + id, { favs: [], history: [] });
+// ---- Weggehaalde films/series uit Verder kijken en Mijn lijst halen (zelfde regels als op de pc) ----
+// Alleen als het ZEKER weg is: niet in de complete, verse lijst (minder dan 6 uur oud, groot genoeg) EN de aanbieder
+// zegt zelf bij dat nummer dat er niets is. Op de telefoon alleen als de complete lijst toch al geladen is (zoeken,
+// Alle films): nooit extra 30 MB downloaden alleen hiervoor. Eén keer per dag.
+let gone = new Set(readJSON('weg', []));
+const notGone = l => (Array.isArray(l) ? l : []).filter(x => !gone.has(x.k || (x.type + ':' + x.id)));
+async function checkGone() {
+  if (!cfg || braked()) return false;
+  const sets = {};
+  for (const type of ['vod', 'series']) {
+    const h = cache.get('l6:' + type + ':all'), l = fullReady[type];
+    if (!h || !Array.isArray(l) || Date.now() - h.t > 6 * 3600e3 || l.length < (type === 'vod' ? 5000 : 1000)) continue;
+    sets[type] = new Set(l.map(x => String(x.id)));
+  }
+  if (!Object.keys(sets).length) return false;
+  const cand = new Map();
+  for (const p of profiles()) { const d = profData(p.id); for (const x of [...(d.history || []), ...(d.favs || [])]) {
+    const k = x.k || (x.type + ':' + x.id);
+    if ((x.type === 'vod' || x.type === 'series') && sets[x.type] && !sets[x.type].has(String(x.id)) && !gone.has(k)) cand.set(k, x);
+  } }
+  let n = 0;
+  for (const [k, x] of [...cand].slice(0, 10)) {
+    try {
+      const j = x.type === 'vod' ? await api({ action: 'get_vod_info', vod_id: x.id, _bg: 1 }) : await api({ action: 'get_series_info', series_id: x.id, _bg: 1 });
+      const empty = x.type === 'vod' ? !j?.movie_data?.stream_id : !Object.keys(j?.episodes || {}).length && (!j?.info || Array.isArray(j.info) || !j.info.name);
+      if (empty) { gone.add(k); n++; }
+    } catch {}
+  }
+  if (n) {
+    writeJSON('weg', [...gone]);
+    for (const p of profiles()) { const d = profData(p.id); d.history = notGone(d.history); d.favs = notGone(d.favs); writeJSON('prof:' + p.id, d); }
+  }
+  return true;
+}
+function dailyGone() {
+  if (Date.now() - (readJSON('weg-controle', 0) || 0) < 24 * 3600e3) return;
+  checkGone().then(ok => { if (ok) writeJSON('weg-controle', Date.now()); }).catch(() => {});
+}
+setTimeout(() => { dailyGone(); setInterval(dailyGone, 3600e3); }, 3 * 60e3);
 const newId = () => [...crypto.getRandomValues(new Uint8Array(5))].map(b => b.toString(16).padStart(2, '0')).join('');
 
 const searchCache = new Map();
@@ -1439,11 +1601,12 @@ async function route(url, init) {
     localStorage.removeItem('tv:prof:' + m[1]);
     return { ok: true };
   }
+  if (p === '/api/gone') return [...gone];
   if ((m = p.match(/^\/api\/me\/(favs|history)$/))) {
     if (!profileId || !profiles().some(x => x.id === profileId)) throw new HttpError(400, 'Geen profiel');
     const d = profData(profileId);
-    if (method === 'PUT') { const b = body(); d[m[1]] = Array.isArray(b) ? b.slice(0, 500) : []; writeJSON('prof:' + profileId, d); return { ok: true }; }
-    return d[m[1]] || [];
+    if (method === 'PUT') { const b = body(); d[m[1]] = notGone(b).slice(0, 500); writeJSON('prof:' + profileId, d); return { ok: true }; }
+    return notGone(d[m[1]]);
   }
 
   if (!cfg) throw new HttpError(401, 'Niet ingelogd');
@@ -1452,10 +1615,11 @@ async function route(url, init) {
   if (p === '/api/refresh' && method === 'POST') {
     // Alleen de lijsten en de gids opnieuw; info/posters blijven (alles opnieuw = honderden vragen = blokkade)
     const LIST = /(^||)(cat:|l6:|epg:)/;
-    for (const k of [...cache.keys()]) if (LIST.test(k)) cache.delete(k);
+    // Bewaarde lijsten NIET weggooien (gaf op de pc een lege app toen de aanbieder niet antwoordde, 2026-12-05):
+    // alleen als verouderd markeren, dan worden ze op een rustig moment opnieuw gehaald.
+    if (braked()) return { ok: false, error: 'Even pauze bij de aanbieder, probeer het later' };
+    for (const [k, h] of cache) if (LIST.test(k)) { h.t = 0; h.queued = false; h.busy = false; }
     stable.clear(); searchCache.clear();
-    for (const t of ['vod', 'series']) { delete fullReady[t]; delete fullLoading[t]; }
-    await idb.clearWhere(k => LIST.test(k));
     await route('/api/home?type=live', {});
     warmUp();
     return { ok: true };
@@ -1523,8 +1687,16 @@ async function route(url, init) {
   if (p === '/api/top') return top10(['live', 'vod', 'series'].includes(q.type) ? q.type : 'live');
   if (p === '/api/archive/channels') return archiveChannels();
   if (p === '/api/archive/day') return archiveDay(q.id, q.date);
-  if (p === '/api/vodinfo') return cached('vi:' + q.id, () => api({ action: 'get_vod_info', vod_id: q.id, _bg: 'now' }), true, 7 * 864e5);
-  if (p === '/api/seriesinfo') return cached('si:' + q.id, () => api({ action: 'get_series_info', series_id: q.id, _bg: 'now' }), true, 864e5);
+  // pre=1: alvast (vinger op een kaart, banner): achtergrondwerk. Zonder pre: echt geopend, dan gaat hij voor
+  // (ook als hij al als achtergrondwerk in de rij stond, bijv. voor een jaartal of poster).
+  if (p === '/api/vodinfo' || p === '/api/seriesinfo') {
+    const vod = p === '/api/vodinfo', k = (vod ? 'vi:' : 'si:') + q.id;
+    const pr = cached(k, () => api({ action: vod ? 'get_vod_info' : 'get_series_info', [vod ? 'vod_id' : 'series_id']: q.id, _bg: q.pre ? true : q.soft ? false : 'now', _tag: k }), true, vod ? 7 * 864e5 : 864e5);
+    if (!q.pre && !q.soft) { promoteApi(k); return pr; }
+    if (q.soft) { pr.catch(() => {}); return (await Promise.race([pr.catch(() => null), new Promise(r => setTimeout(() => r(null), 4000))])) || { pending: 1 }; }
+    pr.catch(() => {});
+    return (await Promise.race([pr.catch(() => null), new Promise(r => setTimeout(() => r(null), 30))])) || { pending: 1 };
+  }
   if (p === '/api/sport') return sportToday();
   if (p === '/api/conns') return connTotals().catch(() => ({ active: -1, max: 0 }));
   if (p === '/api/learned') return learnView();
@@ -1533,7 +1705,9 @@ async function route(url, init) {
   if (p === '/api/epgnow') return epgNow(String(q.ids || '').split(',').filter(x => /^\d+$/.test(x)));
   if (p === '/api/extra') return titleExtra(q.type === 'series' ? 'series' : 'vod', q.name || '').catch(() => ({ imdb: 0, similar: [] }));
   if (p === '/api/epg') {
-    const j = await cached('epg:' + q.id, () => api({ action: 'get_short_epg', stream_id: q.id, limit: 3, _bg: 'now' }), false, 5 * 60e3);
+    const pe = cached('epg:' + q.id, () => api({ action: 'get_short_epg', stream_id: q.id, limit: 3, _bg: 'now', _tag: 'epg:' + q.id }), false, 5 * 60e3);
+    promoteApi('epg:' + q.id); pe.catch(() => {});
+    const j = (await Promise.race([pe.catch(() => null), new Promise(r => setTimeout(() => r(null), 5000))])) || {};
     return (j.epg_listings || []).map(e => ({ t: decodeB64(e.title), d: decodeB64(e.description), s: Number(e.start_timestamp), e: Number(e.stop_timestamp) }));
   }
   throw new HttpError(404, 'Onbekend: ' + p);
@@ -1560,6 +1734,10 @@ const urlAcc = new Map();
 const urlHold = new Map();
 async function pickURL(p, vod, avoid) {
   if (braked()) return null; // noodrem: even niets naar de aanbieder
+  // Een telefoon speelt één ding tegelijk: wat hiervoor speelde is nu echt gestopt. Meteen vrijgeven (telt daarna als
+  // "net gestopt" en mag vervangen worden), anders zei hij bij snel een andere film kiezen "alle schermen bezet"
+  for (const u of [...urlHold.keys()]) releaseURL(u, 0);
+  for (const [k, h] of relLater) { relLater.delete(k); h(); }
   const r = await streamURL(p, { sticky: vod ? STICKY_VOD : STICKY_LIVE, avoid });
   if (r.full) return null; // alles bezet: niet proberen
   if (r.fresh) try { await connGate(); } catch { return null; }
@@ -1567,7 +1745,17 @@ async function pickURL(p, vod, avoid) {
   if (!urlHold.has(r.url)) urlHold.set(r.url, holdConn(r.acc, 0, lingerFor(p)));
   return r.url;
 }
-function releaseURL(url, ms) { const h = urlHold.get(url); if (!h) return; urlHold.delete(url); if (ms === 0) h(); else setTimeout(h, ms == null ? 1000 : ms); }
+const relLater = new Map(); // gestopt, maar nog even als bezet geteld
+function releaseURL(url, ms) {
+  const h = urlHold.get(url); if (!h) return; urlHold.delete(url);
+  if (ms === 0) return h();
+  const k = {}; relLater.set(k, h); setTimeout(() => { if (relLater.delete(k)) h(); }, ms == null ? 1000 : ms);
+}
+// Telefoon: strengere grenzen dan de pc (een verse telefoon zonder lessen vroeg vroeger 24 vragen in 17 s)
+function phoneLimits(T) {
+  T.apiGap = Math.max(T.apiGap, 1500); T.nowGap = 400;
+  T.perMin = Math.min(T.perMin, 16); T.bgPerMin = Math.min(T.bgPerMin, 8); T.per10 = 5;
+}
 loadLearned();
 window.TVBackend = {
   direct: () => cfg ? { base: accBase(catalogAcc()), creds: accCreds(catalogAcc()) } : null,
