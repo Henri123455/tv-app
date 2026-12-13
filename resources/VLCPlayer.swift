@@ -371,12 +371,17 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     // Live zo live mogelijk: eerst een kleine voorraad (1,5 s). Hapert het beeld, dan pas meer voorraad (3 s, dan 5 s);
     // na 10 minuten zonder haperen gaat de volgende zender weer een stapje terug. (Henri, 2026-12-13)
     static let liveSteps = [1500, 3000, 5000]
-    static var liveLevel = 0
+    // Onthouden (ook na afsluiten): hapert het bij jou vaak, dan start live meteen met de juiste voorraad
+    static var liveLevel = UserDefaults.standard.integer(forKey: "tvLiveLevel") {
+        didSet { UserDefaults.standard.set(liveLevel, forKey: "tvLiveLevel") }
+    }
     static var liveSmoothSince = Date()
+    private static var lastBoost = Date.distantPast
     static var liveCaching: Int { liveSteps[min(liveLevel, liveSteps.count - 1)] }
     private var stallTimer: Timer?
     private var stallLastT: Int32 = -1
     private var stallSecs = 0
+    private var stallPlayed = 0 // seconden dat het beeld echt liep sinds starten/wisselen
     private func watchStalls() {
         guard live else { return }
         stallTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] t in
@@ -386,9 +391,11 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     }
     private func stallTick() {
         // Alleen tijdens gewoon live kijken: niet net gestart/gewisseld, niet zelf gepauzeerd, niet op de tv
-        guard everPlayed, !casting, pausedAt == nil, Date() > ignoreStopUntil.addingTimeInterval(3) else { stallSecs = 0; stallLastT = -1; return }
+        guard everPlayed, !casting, pausedAt == nil, Date() > ignoreStopUntil.addingTimeInterval(3) else { stallSecs = 0; stallLastT = -1; stallPlayed = 0; return }
         let now = player.time.intValue
-        if now != stallLastT { stallLastT = now; stallSecs = 0 } else { stallSecs += 1 }
+        if now != stallLastT { stallLastT = now; stallSecs = 0; stallPlayed += 1 } else { stallSecs += 1 }
+        // De eerste seconden na het starten springt/staat de tijd van een zender vaak even: dat is opstarten, geen haperen
+        if stallPlayed < 8 { if stallSecs > 0 { stallSecs = 0 }; return }
         if stallSecs == 0 {
             if Self.liveLevel > 0, Date().timeIntervalSince(Self.liveSmoothSince) > 600 { Self.liveLevel -= 1; Self.liveSmoothSince = Date() }
             return
@@ -396,15 +403,17 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         guard stallSecs == 2 else { return }
         // Beeld staat 2 s stil: meer voorraad en meteen opnieuw verbinden (het haperde toch al)
         Self.liveSmoothSince = Date()
-        guard Self.liveLevel < Self.liveSteps.count - 1, let u = player.media?.url, let media = VLCMedia(url: u) else { return }
+        // Hooguit eens per minuut opnieuw verbinden (anders zelf een bron van onrust)
+        guard Self.liveLevel < Self.liveSteps.count - 1, Date().timeIntervalSince(Self.lastBoost) > 60, let u = player.media?.url, let media = VLCMedia(url: u) else { return }
         Self.liveLevel += 1
+        Self.lastBoost = Date()
         showHint("Even meer voorraad, zodat het niet hapert")
         media.addOption(":network-caching=\(Self.liveCaching)")
         media.addOption(":adaptive-logic=highest")
         Self.audioOptions(media)
         audioChecked = false
         ignoreStopUntil = Date().addingTimeInterval(3)
-        stallSecs = 0; stallLastT = -1
+        stallSecs = 0; stallLastT = -1; stallPlayed = 0
         player.media = media
         player.play()
     }
@@ -1626,25 +1635,41 @@ extension SelfTest {
             host.present(vc, animated: true)
             let before = exits.count
             DispatchQueue.main.asyncAfter(deadline: .now() + 7) { step("SHOT 10-live"); step("GO_HOME") }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 14) {
-                if AVPictureInPictureController.isPictureInPictureSupported() {
-                    check("wegvegen: zwevend venster, speler loopt door", exits.count == before, "exits=\(exits.count - before)")
-                } else {
-                    // Op de achtergrond stopt de speler meteen (verbinding dicht = scherm vrij); de melding aan de app
-                    // volgt pas als de app weer voorgrond krijgt (iOS rondt het sluiten dan pas af)
-                    check("wegvegen zonder beeld-in-beeld: speler stopt meteen (scherm vrij)", vc.isFinished, "gestopt=\(vc.isFinished)")
-                }
-                step("COME_BACK")
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 22) {
-                check("app leeft nog na terugkomen", UIApplication.shared.applicationState != .background, "state=\(UIApplication.shared.applicationState.rawValue)")
-                if !AVPictureInPictureController.isPictureInPictureSupported() {
-                    check("na terugkomen: stoppen gemeld aan de app", exits.count == before + 1 && exits.last?.2 == true, "exits=\(exits.count - before)")
-                }
+            // Niet op vaste tijden: de testmachine reageert soms seconden later. Wachten tot de app echt op de
+            // achtergrond staat, en daarna tot hij echt weer terug is.
+            let pip = AVPictureInPictureController.isPictureInPictureSupported()
+            var done = false, wentBack = false, obs: [NSObjectProtocol] = []
+            func end(_ why: String?) {
+                guard !done else { return }; done = true
+                obs.forEach { NotificationCenter.default.removeObserver($0) }
+                if let why = why { check(why, false) }
                 step("SHOT 11-terug")
                 log("KLAAR: \(fails) fout(en)")
                 step("DONE")
             }
+            obs.append(NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
+                guard !wentBack else { return }; wentBack = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                    if pip {
+                        check("wegvegen: zwevend venster, speler loopt door", exits.count == before, "exits=\(exits.count - before)")
+                    } else {
+                        // Op de achtergrond stopt de speler meteen (verbinding dicht = scherm vrij); de melding aan de app
+                        // volgt pas als de app weer voorgrond krijgt (iOS rondt het sluiten dan pas af)
+                        check("wegvegen zonder beeld-in-beeld: speler stopt meteen (scherm vrij)", vc.isFinished, "gestopt=\(vc.isFinished)")
+                    }
+                    step("COME_BACK")
+                }
+            })
+            obs.append(NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+                guard wentBack else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                    guard !done else { return }
+                    check("app leeft nog na terugkomen", UIApplication.shared.applicationState != .background, "state=\(UIApplication.shared.applicationState.rawValue)")
+                    if !pip { check("na terugkomen: stoppen gemeld aan de app", exits.count == before + 1 && exits.last?.2 == true, "exits=\(exits.count - before)") }
+                    end(nil)
+                }
+            })
+            DispatchQueue.main.asyncAfter(deadline: .now() + 75) { end(wentBack ? "app kwam niet terug van het beginscherm" : "app ging niet naar het beginscherm") }
         }
     }
 }
