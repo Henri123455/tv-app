@@ -1091,11 +1091,76 @@ function playArchive(ch, p, dayLabel) {
 // ---- Zoeken ----
 const NL_SUGGEST = ['NPO 1', 'RTL 4', 'SBS 6', 'ESPN 1', 'Ziggo Sport', 'Eredivisie', 'Champions League', 'Formule 1', 'Viaplay', 'DAZN', 'NOS Journaal', 'Videoland', 'Netflix', 'Disney+', 'Kinderfilms', 'Nederlands gesproken'];
 const SORTS = [['match', 'Beste match'], ['new', 'Nieuwste'], ['popular', 'Meest bekeken']];
+// ---- Zoeken: bladeren op land en soort (uit de categorieën van de aanbieder; rijen laden pas als ze in beeld komen) ----
+const BROWSE_GENRES = [
+  ['docu', 'Docu', /DOCU|DOKU|DOCUMENT|BELGESEL|BIOPIC|DISCOVERY|HISTORY/],
+  ['kids', 'Kids', /KIDS|KINDER|COCUK|ÇOCUK|CARTOON|DECA|ANIMATION|FAMIL/],
+  ['actie', 'Actie', /ACTION|AKTION|ABENTEUER|ADVENTURE|MARVEL/],
+  ['komedie', 'Komedie', /COMED|KOMEDIE|HUMOUR/],
+  ['horror', 'Horror', /HORR/],
+  ['thriller', 'Thriller', /THRILLER|KRIMI|CRIME|GANGSTER/],
+  ['romantiek', 'Romantiek', /ROMAN|ROMATIK|WITHLOVE|HALLMARK|LIFETIME/],
+  ['anime', 'Anime', /ANIME|MANGA|JAPANIME/],
+  ['sport', 'Sport', /SPORT|UFC|FIGHT|\bF1\b|PPV|ESPN/],
+  ['muziek', 'Muziek', /CONCERT|MUSIC|SPECTACLE/],
+  ['feest', 'Kerst', /KERST|X ?MAS|NOËL|NOEL|SINTERKLAAS/],
+];
+const BROWSE_EN = ['ALL', 'US', 'UK', 'GB', 'EN'];
+const browseLand = code => BROWSE_EN.includes(code) ? 'EN' : code;
+const browseLandName = c => c === 'EN' ? 'Engels' : c === 'NL' ? 'Nederland' : countryName(c);
+const BROWSE_ORDER = ['NL', 'BE', 'EN', 'DE', 'FR', 'TR', 'ES'];
+async function renderBrowsePanel(box) {
+  // Geen keuze Films/Series: eerst zenders, dan series, dan films; een groep zonder resultaat komt er niet bij
+  const st = { land: 'NL', genre: '', ...store.get('browse', {}) };
+  box.innerHTML = `<div class="browse">
+    <div class="browse-sect"><h4>Land</h4><div class="browse-chips" data-lands></div></div>
+    <div class="browse-sect"><h4>Soort</h4><div class="browse-chips" data-genres></div></div></div><div class="browse-rows"></div>`;
+  const rows = $('.browse-rows', box);
+  const TYPES = [['live', 'Zenders'], ['series', 'Series'], ['vod', 'Films']];
+  const draw = async () => {
+    store.set('browse', { land: st.land, genre: st.genre });
+    const all = await Promise.all(TYPES.map(([t]) => getCats(t).catch(() => [])));
+    if (!box.isConnected) return;
+    if (!all.some(l => l.length)) { rows.innerHTML = '<div class="empty"><p>Even geen verbinding.</p></div>'; return; }
+    const cats = all.flatMap((l, i) => l.map(c => ({ c, t: TYPES[i][0] })));
+    const lands = [...new Set(cats.map(x => browseLand(x.c.code)).filter(c => c && c !== 'OVERIG'))]
+      .sort((a, b) => ((BROWSE_ORDER.indexOf(a) + 1) || 99) - ((BROWSE_ORDER.indexOf(b) + 1) || 99) || browseLandName(a).localeCompare(browseLandName(b)));
+    if (!lands.includes(st.land)) st.land = lands[0];
+    const inLand = cats.filter(x => browseLand(x.c.code) === st.land);
+    const g = BROWSE_GENRES.find(x => x[0] === st.genre);
+    const fits = (x, re) => re.test(x.c.name.toUpperCase());
+    $('[data-lands]', box).innerHTML = lands.map(l => `<button class="chip ${l === st.land ? 'active' : ''}" data-bl="${esc(l)}">${esc(browseLandName(l))}</button>`).join('');
+    $('[data-genres]', box).innerHTML = `<button class="chip ${!g ? 'active' : ''}" data-bg="">Alles</button>` +
+      BROWSE_GENRES.filter(x => x[0] === st.genre || inLand.some(c => fits(c, x[2]))).map(x => `<button class="chip ${x[0] === st.genre ? 'active' : ''}" data-bg="${x[0]}">${x[1]}</button>`).join('');
+    const act = $('[data-lands] .active', box);
+    if (act) act.parentElement.scrollLeft = act.offsetLeft - 20;
+    const list = g ? inLand.filter(x => fits(x, g[2])) : inLand;
+    rows.textContent = '';
+    if (!list.length) {
+      const elders = lands.filter(l => cats.some(x => browseLand(x.c.code) === l && fits(x, g[2])));
+      rows.innerHTML = `<div class="browse-none"><p>Geen ${esc(g[1].toLowerCase())} uit ${esc(browseLandName(st.land))}.</p>${elders.length ? `<p class="muted">Wel uit:</p><div class="browse-chips wrap">${elders.map(l => `<button class="chip" data-bl="${esc(l)}">${esc(browseLandName(l))}</button>`).join('')}</div>` : ''}</div>`;
+      return;
+    }
+    for (const [t, label] of TYPES) {
+      const part = list.filter(x => x.t === t);
+      if (!part.length) continue;
+      rows.insertAdjacentHTML('beforeend', `<h3 class="browse-head">${label}</h3>`);
+      for (const x of part) rows.appendChild(lazyCategoryRow(t, x.c));
+    }
+  };
+  box.onclick = e => {
+    const l = e.target.closest('[data-bl]'), gg = e.target.closest('[data-bg]');
+    if (l) st.land = l.dataset.bl; else if (gg) st.genre = gg.dataset.bg; else return;
+    draw();
+  };
+  draw();
+}
+
 function renderSearch() {
   const page = S.pages.search;
   page.innerHTML = `<div class="grid-page top-pad"><h2 class="page-title">Zoeken</h2>
     <div class="search-box"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg><input type="search" placeholder="Zenders, films, series…" autocomplete="off" enterkeyhint="search"></div>
-    <div class="seg">${SORTS.map(([k, l]) => `<button data-sort="${k}">${l}</button>`).join('')}</div>
+    <div class="seg search-sort" hidden>${SORTS.map(([k, l]) => `<button data-sort="${k}">${l}</button>`).join('')}</div>
     <div class="suggest"></div><div class="results"></div></div>`;
   const input = $('input', page), out = $('.results', page), sug = $('.suggest', page);
   let sort = store.get('sort', 'match');
@@ -1104,9 +1169,10 @@ function renderSearch() {
   const chips = (title, list) => list.length ? `<div class="sug-group"><h4>${title}</h4><div class="sug-chips">${list.map(s => `<button class="chip" data-q="${esc(s)}">${esc(s)}</button>`).join('')}</div></div>` : '';
   const idle = () => {
     // Rustig en overzichtelijk: een paar suggesties en je laatste paar titels, elk op één regel
-    const recent = [...new Set(hist().map(x => tidyName(x.n).replace(YEAR_RE, '')))].slice(0, 5);
-    sug.innerHTML = chips('Recent bekeken', recent) + chips('Probeer', NL_SUGGEST.slice(0, 6));
+    // Geen losse namen meer: bladeren op land en soort
+    $('.search-sort', page).hidden = true;
     out.innerHTML = '';
+    if (!sug.querySelector('.browse')) renderBrowsePanel(sug);
   };
   sug.onclick = e => { const c = e.target.closest('[data-q]'); if (c) { input.value = c.dataset.q; run(true); } };
   $$('.seg button', page).forEach(b => b.onclick = () => { sort = b.dataset.sort; store.set('sort', sort); markSort(); run(true); });
@@ -1124,7 +1190,8 @@ function renderSearch() {
     clearTimeout(timer);
     const q = input.value.trim();
     if (!q) return idle();
-    if (q.length >= 2) suggest(q);
+    if (sug.firstChild) sug.textContent = '';
+    $('.search-sort', page).hidden = false;
     timer = setTimeout(async () => {
       const my = ++seq;
       if (q.length < 2) { out.innerHTML = ''; return; }
@@ -1132,7 +1199,7 @@ function renderSearch() {
       try {
         const r = await api(`/api/search?q=${encodeURIComponent(q)}&sort=${sort}`);
         if (my !== seq) return;
-        const parts = [['live', 'Zenders'], ['vod', 'Films'], ['series', 'Series']].filter(([t]) => r[t].length);
+        const parts = [['live', 'Zenders'], ['series', 'Series'], ['vod', 'Films']].filter(([t]) => r[t]?.length);
         // Volgen: melding (belletje) zodra er iets met deze naam bij komt, bijv. een wedstrijd die nog niet beschikbaar is
         const followBtn = q.length >= 3 ? `<button class="follow-btn" data-follow="${esc(q)}"><svg viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg>Laat het me weten als er iets nieuws met "${esc(q)}" verschijnt</button>` : '';
         if (!parts.length) { out.innerHTML = `<div class="empty"><h3>Niets gevonden</h3><p>Probeer een andere zoekterm.</p>${followBtn}</div>`; $('[data-follow]', out)?.addEventListener('click', e => followTerm(e.currentTarget.dataset.follow)); return; }
@@ -1149,7 +1216,7 @@ function renderSearch() {
   input.oninput = () => run(false);
   input.onkeydown = e => { if (e.key === 'Enter') { input.blur(); run(true); } };
   idle();
-  setTimeout(() => input.focus(), 50);
+  if (!TOUCH) setTimeout(() => input.focus(), 50);
 }
 
 // Alle films/series: per 120 bijladen terwijl je scrolt

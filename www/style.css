@@ -1302,3 +1302,20 @@ input, textarea, [contenteditable], code { -webkit-user-select: text; user-selec
   .live-hero p { -webkit-line-clamp: 1; margin-bottom: 14px; font-size: 14px; }
   .hero-logo { right: 50%; top: max(68px, calc(env(safe-area-inset-top) + 56px)); transform: translateX(50%); width: 62vw; max-width: 290px; max-height: 36%; border-radius: 14px; }
 }
+
+/* Zoeken: bladeren op land en soort */
+.browse { margin: 4px 0 6px; }
+.browse .browse-type { margin: 16px var(--gutter) 4px; display: flex; width: calc(100% - 2 * var(--gutter)); max-width: 360px; }
+.browse .browse-type button { flex: 1; padding: 9px 0; font-size: 14.5px; }
+.browse-sect h4 { margin: 18px var(--gutter) 9px; font-size: 13px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.browse-chips { display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; padding: 2px var(--gutter) 4px; scroll-behavior: smooth; }
+.browse-chips::-webkit-scrollbar { display: none; }
+.browse-chips .chip { flex: none; padding: 9px 16px; font-size: 14.5px; }
+.browse-chips.wrap { flex-wrap: wrap; overflow: visible; padding: 0; }
+.browse-rows { margin-top: 14px; }
+.browse-rows .row { margin-top: 8px; }
+.browse-none { margin: 22px var(--gutter); }
+.browse-none p { margin: 0 0 10px; font-size: 15px; }
+.search-box input { font-size: 17px; }
+.browse-head { margin: 26px var(--gutter) 0; font-size: 22px; font-weight: 800; letter-spacing: -.02em; }
+.browse-rows > .browse-head:first-child { margin-top: 6px; }
