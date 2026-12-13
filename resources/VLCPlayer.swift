@@ -368,54 +368,8 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private var casting = false
     private let airplay = AVRoutePickerView()
     private let airplayButton = UIButton(type: .system)
-    // Live zo live mogelijk zonder haperen (Henri, 2026-12-13). Telefoon: snel beeld (2 s voorraad, dus vlot zappen),
-    // dan ongemerkt 4% langzamer tot er 4 s voorraad is (veilig), daarna ongemerkt 4% sneller terug richting 2 s zolang
-    // het stabiel loopt. Stond het beeld even stil, dan gaat de ondergrens omhoog en bouwt hij ongemerkt weer bij; die
-    // ondergrens geldt de rest van die zender. Nooit opnieuw verbinden of springen; elke zender begint opnieuw.
-    static let liveCaching = 2000
-    static let liveSafe = 4.0
-    private var stallTimer: Timer?
-    private var stallLastT: Int32 = -1
-    private var stallSecs = 0
-    private var stallPlayed = 0
-    // Voorraad schatten: begonnen met liveCaching; elke seconde die sneller dan echt is afgespeeld gaat ervan af,
-    // elke seconde stilstand komt erbij
-    private var lcWall0 = Date(), lcMedia0: Int32 = 0, lcStarted = false
-    private var lcGoal = 4.0, lcFloor = 2.0, lcChanged = Date(), lcRate: Float = 1
-    private func resetLiveCtl() {
-        lcStarted = false; lcGoal = Self.liveSafe; lcFloor = 2; lcChanged = Date()
-        if lcRate != 1 { lcRate = 1; player.rate = 1 }
-    }
-    private func watchStalls() {
-        guard live else { return }
-        resetLiveCtl()
-        stallTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] t in
-            guard let self = self, !self.finished else { t.invalidate(); return }
-            self.stallTick()
-        }
-    }
-    private func stallTick() {
-        // Alleen tijdens gewoon live kijken: niet net gestart/gewisseld, niet zelf gepauzeerd, niet op de tv
-        guard everPlayed, !casting, pausedAt == nil, Date() > ignoreStopUntil.addingTimeInterval(3) else {
-            stallSecs = 0; stallLastT = -1; stallPlayed = 0
-            if lcStarted { resetLiveCtl() } // nieuwe zender of opnieuw verbonden: opnieuw beginnen
-            return
-        }
-        let now = player.time.intValue
-        if now != stallLastT { stallLastT = now; stallSecs = 0; stallPlayed += 1 } else { stallSecs += 1 }
-        if !lcStarted { lcStarted = true; lcWall0 = Date(); lcMedia0 = now; return }
-        let drift = Double(now - lcMedia0) / 1000 - Date().timeIntervalSince(lcWall0)
-        let buf = Double(Self.liveCaching) / 1000 - drift
-        if stallSecs >= 1 && stallPlayed >= 8 {
-            // Krap geweest: ondergrens omhoog (deze zender niet meer zo kort) en doel erboven
-            if stallSecs == 1 { lcFloor = min(9, max(lcFloor, lcGoal - 1) + 1.5); lcGoal = max(lcGoal, lcFloor + 1); lcChanged = Date() }
-            return
-        }
-        // Pas dichter naar live als de voorraad het doel echt gehaald heeft (eerst veilig, dan korter)
-        if abs(buf - lcGoal) <= 0.4, Date().timeIntervalSince(lcChanged) > 20, lcGoal > lcFloor { lcGoal = max(lcFloor, lcGoal - 0.5); lcChanged = Date() }
-        let r: Float = buf > lcGoal + 0.4 ? 1.04 : buf < lcGoal - 0.4 ? 0.96 : 1
-        if r != lcRate { lcRate = r; player.rate = r }
-    }
+    // Live iets meer voorraad (minder haperen bij een drukke aanbieder), films starten sneller
+    static let liveCaching = 4000
     // Geluid: Dolby (AC-3/E-AC-3) zonder "nachtstand"-compressie, zodat het voller en levendiger klinkt
     static func audioOptions(_ m: VLCMedia) {
         m.addOption(":avcodec-options={drc_scale=0}")
@@ -509,10 +463,6 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private var seeking = false
     private var finished = false
     var isFinished: Bool { finished } // voor de zelftest
-    var testMediaMs: Int32 { player.time.intValue }
-    var testRate: Float { lcRate }
-    var testPlaying: Bool { player.isPlaying }
-    func testForceGoal(_ g: Double) { lcFloor = min(lcFloor, g); lcGoal = g }
     private var everPlayed = false
 
     // Live tv: geen tijdbalk of tijden (die sloegen nergens op, bijv. "0:50 / 0:59"), maar gewoon "LIVE"
@@ -820,7 +770,6 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         if start > 1 { media.addOption(":start-time=\(Int(start))") }
         player.media = media
         player.drawable = videoView
-        watchStalls()
         player.delegate = self
         spinner.startAnimating()
         player.play()
@@ -1638,19 +1587,7 @@ extension SelfTest {
             host.present(vc, animated: true)
             let before = exits.count
             // Live-regelaar: eerst ongemerkt langzamer (voorraad opbouwen), dan sneller (dichter naar live), zonder haperen
-            var m1: Int32 = 0, w1 = Date()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 12) { m1 = vc.testMediaMs; w1 = Date(); log("live: tempo \(vc.testRate)") }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
-                let r = Double(vc.testMediaMs - m1) / 1000 / Date().timeIntervalSince(w1)
-                check("live: ongemerkt langzamer om voorraad op te bouwen", vc.testRate == 0.96 && r > 0.9 && r < 0.995 && vc.testPlaying, "tempo \(vc.testRate), gemeten \(String(format: "%.3f", r))")
-                vc.testForceGoal(0.5)
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 22) { m1 = vc.testMediaMs; w1 = Date() }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
-                let r = Double(vc.testMediaMs - m1) / 1000 / Date().timeIntervalSince(w1)
-                check("live: ongemerkt sneller richting live, zonder haperen", vc.testRate == 1.04 && r > 1.005 && r < 1.09 && vc.testPlaying, "tempo \(vc.testRate), gemeten \(String(format: "%.3f", r))")
-                step("SHOT 10-live"); step("GO_HOME")
-            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 7) { step("SHOT 10-live"); step("GO_HOME") }
             // Niet op vaste tijden: de testmachine reageert soms seconden later. Wachten tot de app echt op de
             // achtergrond staat, en daarna tot hij echt weer terug is.
             let pip = AVPictureInPictureController.isPictureInPictureSupported()
