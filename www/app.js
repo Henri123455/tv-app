@@ -1128,16 +1128,17 @@ async function renderBrowsePanel(box) {
     if (!lands.includes(st.land)) st.land = lands[0];
     const inLand = cats.filter(x => browseLand(x.c.code) === st.land);
     const g = BROWSE_GENRES.find(x => x[0] === st.genre);
-    const fits = (x, re) => re.test(x.c.name.toUpperCase());
+    // Docu = documentaires (series/films), geen zenders
+    const fits = (x, gg) => !(gg[0] === 'docu' && x.t === 'live') && gg[2].test(x.c.name.toUpperCase());
     $('[data-lands]', box).innerHTML = lands.map(l => `<button class="chip ${l === st.land ? 'active' : ''}" data-bl="${esc(l)}">${esc(browseLandName(l))}</button>`).join('');
     $('[data-genres]', box).innerHTML = `<button class="chip ${!g ? 'active' : ''}" data-bg="">Alles</button>` +
-      BROWSE_GENRES.filter(x => x[0] === st.genre || inLand.some(c => fits(c, x[2]))).map(x => `<button class="chip ${x[0] === st.genre ? 'active' : ''}" data-bg="${x[0]}">${x[1]}</button>`).join('');
+      BROWSE_GENRES.filter(x => x[0] === st.genre || inLand.some(c => fits(c, x))).map(x => `<button class="chip ${x[0] === st.genre ? 'active' : ''}" data-bg="${x[0]}">${x[1]}</button>`).join('');
     const act = $('[data-lands] .active', box);
     if (act) act.parentElement.scrollLeft = act.offsetLeft - 20;
-    const list = g ? inLand.filter(x => fits(x, g[2])) : inLand;
+    const list = g ? inLand.filter(x => fits(x, g)) : inLand;
     rows.textContent = '';
     if (!list.length) {
-      const elders = lands.filter(l => cats.some(x => browseLand(x.c.code) === l && fits(x, g[2])));
+      const elders = lands.filter(l => cats.some(x => browseLand(x.c.code) === l && fits(x, g)));
       rows.innerHTML = `<div class="browse-none"><p>Geen ${esc(g[1].toLowerCase())} uit ${esc(browseLandName(st.land))}.</p>${elders.length ? `<p class="muted">Wel uit:</p><div class="browse-chips wrap">${elders.map(l => `<button class="chip" data-bl="${esc(l)}">${esc(browseLandName(l))}</button>`).join('')}</div>` : ''}</div>`;
       return;
     }
