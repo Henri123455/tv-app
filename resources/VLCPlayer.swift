@@ -267,7 +267,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private let airplay = AVRoutePickerView()
     private let airplayButton = UIButton(type: .system)
     // Live iets meer voorraad (minder haperen bij een drukke aanbieder), films starten sneller
-    static let liveCaching = 2500
+    static let liveCaching = 3000
     // Geluid: Dolby (AC-3/E-AC-3) zonder "nachtstand"-compressie, zodat het voller en levendiger klinkt
     static func audioOptions(_ m: VLCMedia) {
         m.addOption(":avcodec-options={drc_scale=0}")

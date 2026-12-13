@@ -219,7 +219,18 @@ function toggleFav(k) {
   put('/api/me/favs', S.favs);
   if (S.tab === 'mine') renderMine();
 }
-const hist = () => S.hist;
+// Weggehaalde titels blijven als 'gone' bewaard (met tijd), zodat een ander apparaat ze niet terugzet
+const hist = () => S.hist.filter(x => !x.gone);
+function removeHist(k) {
+  const x = S.hist.find(h => h.k === k); if (!x) return;
+  S.hist = capHist([{ k, type: x.type, id: x.id, gone: 1, t: Date.now() }, ...S.hist.filter(h => h.k !== k)]);
+  store.set(profileKey('history'), S.hist);
+  flushHist();
+  $(`.card[data-rm="${CSS.escape(k)}"]`).forEach(c => c.remove());
+  $('.shelf').forEach(s => { if (s._list) s._list = s._list.filter(x => favKey(s._type, x.id) !== k); if (s._list && !s._list.length && !s.querySelector('.card')) s.closest('.row')?.remove(); });
+  if (S.tab === 'mine') renderMine();
+  toast('Verwijderd uit Verder kijken');
+}
 let histTimer;
 function mergeHist(a, b) {
   const m = new Map();
@@ -227,7 +238,7 @@ function mergeHist(a, b) {
   return capHist([...m.values()].sort((x, y) => (y.t || 0) - (x.t || 0)));
 }
 // Zenders tellen apart mee: vroeger duwde zappen langs veel zenders je films en series uit "verder kijken"
-const capHist = list => { let live = 0, rest = 0; return list.filter(x => x.type === 'live' ? ++live <= 30 : ++rest <= 150); };
+const capHist = list => { let live = 0, rest = 0, gone = 0; return list.filter(x => x.gone ? ++gone <= 200 : x.type === 'live' ? ++live <= 30 : ++rest <= 150); };
 // Zelfde titel, andere versie/bron (ander nummer bij de aanbieder): toch weten waar je was
 const histName = n => tidyName(n || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 function findHist(type, it) {
@@ -237,7 +248,7 @@ function findHist(type, it) {
 // Per aflevering onthouden waar je was (niet alleen de laatste aflevering)
 const epPos = (h, id) => { const p = h?.eps?.[id]; if (p) return { pos: p[0], dur: p[1] }; return h?.ep && String(h.ep.id) === String(id) ? { pos: h.pos || 0, dur: h.dur || 0 } : null; };
 function saveHist(entry) {
-  const prev = S.hist.find(x => x.k === entry.k);
+  const prev = S.hist.find(x => x.k === entry.k && !x.gone);
   if (entry.type === 'series') {
     const eps = { ...(prev?.eps || {}) };
     if (entry.ep && entry.pos != null) { delete eps[entry.ep.id]; eps[entry.ep.id] = [Math.round(entry.pos), Math.round(entry.dur || 0)]; }
@@ -283,6 +294,9 @@ async function cachedApi(url, onFresh) {
 }
 
 // ================= Kaarten =================
+// Beschrijving ingeklapt onder een balk: elke film/serie ziet er hetzelfde uit; tik op de balk om de tekst te lezen
+const plotBar = (label, text, credits = '') => `<div class="plot-box"><button class="plot-bar" data-plotbar><span>${esc(label)}</span><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button><div class="plot-more">${text ? `<p class="plot">${esc(text)}</p>` : '<p class="plot muted">Geen beschrijving beschikbaar.</p>'}${credits ? `<div class="credits">${credits}</div>` : ''}</div></div>`;
+const X_ICON = '<svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg>';
 const HEART = '<svg viewBox="0 0 24 24"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/></svg>';
 const PLAY_ICON = '<svg viewBox="0 0 24 24"><path d="M7 4l13 8-13 8z" fill="currentColor"/></svg>';
 // Dikke pijlpunt (zonder staafje) achter "Bekijk meer", even hoog als de tekst
@@ -305,9 +319,9 @@ function cardHTML(type, x, opt = {}) {
   const live = type === 'live';
   if (!img && !live) needArt(type, x.id);
   const prog = opt.progress ? `<div class="progress"><i style="width:${Math.min(100, opt.progress * 100).toFixed(1)}%"></i></div>` : '';
-  return `<button class="card ${live ? 'live' : 'poster'}" data-k="${esc(k)}">
+  return `<button class="card ${live ? 'live' : 'poster'}" data-k="${esc(k)}"${opt.rm ? ` data-rm="${esc(k)}"` : ''}>
     <div class="art">${img ? `<img decoding="async" referrerpolicy="no-referrer" alt="${esc(x.n)}" data-src="${esc(live ? img : sized(img))}">` : live ? `<span class="initials">${initials(x.n)}</span>` : placeholder(x.n)}
-      <span class="fav-badge ${isFav(k) ? 'on' : ''}" data-fav="${esc(k)}">${HEART}</span>${prog}</div>
+      ${opt.rm ? `<span class="rm-badge" data-rmhist="${esc(k)}" title="Weghalen">${X_ICON}</span>` : `<span class="fav-badge ${isFav(k) ? 'on' : ''}" data-fav="${esc(k)}">${HEART}</span>`}${prog}</div>
     <div class="name"${type === 'series' && !lastSeason[x.id] ? ` data-sy="${esc(x.id)}"` : ''}>${esc(type === 'series' ? seriesName(x) : tidyName(x.n))}</div>${opt.sub ?`<div class="sub">${esc(opt.sub)}</div>` : ''}${live && !opt.sub ? '<div class="now-t">&nbsp;</div>' : ''}
   </button>`;
 }
@@ -481,7 +495,7 @@ function fillShelf(shelf, type, list, opt = {}) { // list/opt worden bijgewerkt 
   shelf._list = list; shelf._type = type;
   let n = 0;
   const more = () => {
-    const html = list.slice(n, n + CHUNK).map((x, i) => cardHTML(type, x, opt.progressOf ? { progress: opt.progressOf(x) } : opt)).join('');
+    const html = list.slice(n, n + CHUNK).map((x, i) => cardHTML(type, x, opt.progressOf ? { progress: opt.progressOf(x), rm: opt.rm } : opt)).join('');
     n += CHUNK;
     shelf.querySelector('.sentinel')?.remove();
     shelf.insertAdjacentHTML('beforeend', html);
@@ -611,10 +625,12 @@ function heroCarousel(hero, slides) {
   if (!slides.length) { hero.classList.add('flat'); return; }
   const ambient = $('.ambient', hero.parentElement);
   const glow = s => { const u = s.bg || s.poster; if (ambient) ambient.style.backgroundImage = u ? `url("${u}")` : 'none'; hero._glow = u; if (!hero.closest('[hidden]')) setGlow(u); };
-  hero.innerHTML = slides.map((s, i) => `<div class="hero-slide ${i ? '' : 'on'} ${s.poster ? 'poster' : ''}">
+  hero.innerHTML = slides.map((s, i) => `<div class="hero-slide ${i ? '' : 'on'} ${s.poster ? 'poster' : ''} ${s.logo ? 'logo-slide' : ''}">
       ${s.poster
         ? `<div class="hero-bg poster-fill" style="background-image:url('${esc(sized(s.poster, 'w154'))}')"></div><img class="hero-poster" src="${esc(sized(s.poster, 'w500'))}" alt="" referrerpolicy="no-referrer" loading="lazy">`
-        : `<div class="hero-bg ${s.logo ? 'logo' : ''}" style="background-image:url('${esc(s.logo ? s.bg : bgSized(s.bg))}')"></div>`}
+        : s.logo
+        ? `<div class="hero-bg poster-fill logo-fill" style="background-image:url('${esc(s.bg)}')"></div><img class="hero-logo" src="${esc(s.bg)}" alt="" referrerpolicy="no-referrer" loading="lazy" onerror="this.remove()">`
+        : `<div class="hero-bg" style="background-image:url('${esc(bgSized(s.bg))}')"></div>`}
       <div class="hero-text"><div class="hero-kicker">${s.kicker}</div><h1>${esc(s.title)}</h1><p>${esc(s.text || '')}</p><div class="hero-actions">${s.actions}</div></div>
     </div>`).join('') + (slides.length > 1 ? `<div class="hero-dots">${slides.map((_, i) => `<button class="${i ? '' : 'on'}" data-i="${i}" aria-label="Dia ${i + 1}"></button>`).join('')}</div>` : '');
   let cur = 0, timer;
@@ -697,7 +713,7 @@ function prepareTabs() {
 function topRows(type, box) {
   const h = hist().filter(x => x.type === type);
   // Telefoon-app: bij Live TV geen "Recent bekeken" (wel bij films en series: "Verder kijken")
-  if (h.length && !(IS_APP && type === 'live')) box.appendChild(itemsRow(type, type === 'live' ? 'Recent bekeken' : 'Verder kijken', h, { progressOf: x => x.dur ? x.pos / x.dur : 0 }));
+  if (h.length && !(IS_APP && type === 'live')) box.appendChild(itemsRow(type, type === 'live' ? 'Recent bekeken' : 'Verder kijken', h, { progressOf: x => x.dur ? x.pos / x.dur : 0, rm: true }));
   const f = S.favs.filter(x => x.type === type);
   if (f.length) box.appendChild(itemsRow(type, 'Mijn lijst', f));
   box.appendChild(topTen(type));
@@ -743,11 +759,12 @@ async function renderLive() {
   const popular = home.nl[0]?.items || [];
   const sport = home.nl.find(r => /ESPN/.test(r.title))?.items || [];
   const pick = [...popular.slice(0, 5), ...sport.filter(x => /^ESPN 1$|^Ziggo Sport$/i.test(tidyName(x.n)))];
+  $('.hero', page).classList.add('live-hero');
   heroCarousel($('.hero', page), pick.map(it => {
     const k = favKey('live', it.id); items.set(k, { ...it, type: 'live' });
     return {
       bg: it.i, logo: true, kicker: 'Live', title: tidyName(it.n), text: '',
-      actions: `<button class="btn primary" data-play="${esc(k)}">${PLAY_ICON}Kijk live</button><button class="btn glass round-btn ${isFav(k) ? 'on' : ''}" data-fav="${esc(k)}" title="Mijn lijst">${HEART}</button>`,
+      actions: `<button class="btn primary" data-play="${esc(k)}">${PLAY_ICON}Kijk live</button><button class="btn glass round-btn ${isFav(k) ? 'on' : ''}" data-fav="${esc(k)}" title="Mijn lijst">${HEART}</button>${IS_APP ? '<button class="btn glass sport-hero" data-sport><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5l4 2.9-1.5 4.7h-5L8 10.4z"/></svg>Sport vandaag</button>' : ''}`,
       onShow: el => nowPlaying(it.id, el, tidyName(it.n)),
     };
   }));
@@ -756,6 +773,8 @@ async function renderLive() {
   const nlBox = $('.rows-nl', page);
   nlBox.innerHTML = `<h2 class="section-title"><span class="nl-flag"></span>Nederland<button class="sport-pill" id="sportBtn"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5l4 2.9-1.5 4.7h-5L8 10.4z"/></svg>Sport vandaag</button></h2>`;
   $('#sportBtn', nlBox).onclick = openSportToday;
+  // Telefoon: geen kop "Nederland" (rustiger); Sport vandaag zit in de banner
+  if (IS_APP) nlBox.innerHTML = '';
   for (const r of home.nl) nlBox.appendChild(itemsRow('live', r.title, r.items, { count: true }));
 
   const other = $('.rows-other', page);
@@ -905,7 +924,7 @@ function renderMine() {
     return;
   }
   // Per soort alleen de eerste paar (net als bij Zoeken); de rest achter "Alles laten zien", zo blijft de lijst kort
-  const opt = x => view === 'recent' && x.dur ? { progress: x.pos / x.dur, sub: x.ep ? `S${x.ep.season} A${x.ep.num}` : '' } : (x.ep ? { sub: `S${x.ep.season} A${x.ep.num}` } : {});
+  const opt = x => view === 'recent' ? { rm: true, ...(x.dur ? { progress: x.pos / x.dur } : {}), sub: x.ep ? `S${x.ep.season} A${x.ep.num}` : '' } : (x.ep ? { sub: `S${x.ep.season} A${x.ep.num}` } : {});
   for (const [t, label] of [['live', 'Zenders'], ['vod', 'Films'], ['series', 'Series']]) {
     const l = list.filter(f => f.type === t);
     if (!l.length) continue;
@@ -1199,6 +1218,11 @@ window.addEventListener('popstate', () => { const c = layers.pop(); c && c(); })
 let longPressFired = false;
 document.addEventListener('click', e => {
   if (longPressFired) { longPressFired = false; e.preventDefault(); return; }
+  if (e.target.closest('[data-sport]')) { openSportToday(); return; }
+  const pb = e.target.closest('[data-plotbar]');
+  if (pb) { pb.parentElement.classList.toggle('open'); return; }
+  const rm = e.target.closest('[data-rmhist]');
+  if (rm) { e.stopPropagation(); e.preventDefault(); removeHist(rm.dataset.rmhist); return; }
   const fav = e.target.closest('[data-fav]');
   if (fav) { e.stopPropagation(); e.preventDefault(); toggleFav(fav.dataset.fav); return; }
   const play = e.target.closest('[data-play]');
@@ -1361,8 +1385,7 @@ async function openMovie(it) {
         <button class="round" id="mSource" title="Andere bron">${SOURCE_ICON}</button>
       </div>
       <div class="versions" hidden></div>
-      ${i.plot || i.description ? `<p class="plot">${esc(i.plot || i.description)}</p>` : ''}
-      <div class="credits">${i.cast ? `<div><b>Met</b> ${esc(i.cast)}</div>` : ''}${i.director ? `<div><b>Regie</b> ${esc(i.director)}</div>` : ''}</div>
+      ${plotBar('Over deze film', i.plot || i.description, (i.cast ? `<div><b>Met</b> ${esc(i.cast)}</div>` : '') + (i.director ? `<div><b>Regie</b> ${esc(i.director)}</div>` : ''))}
     </div>`;
   heroArt($('#sheetCard .sheet-hero'), backdrops, it.i || i.movie_image || i.cover_big, 700);
   sheetExtras('vod', it, raw.youtube_trailer || i.youtube_trailer);
@@ -1407,7 +1430,7 @@ async function openSeries(it, src) { // src: een andere versie van de serie (via
         <button class="round" id="mSource" title="Andere bron">${SOURCE_ICON}</button>
       </div>
       <div class="versions" hidden></div>
-      ${i.plot ? `<p class="plot">${esc(i.plot)}</p>` : ''}
+      ${plotBar('Over deze serie', i.plot, i.cast ? `<div><b>Met</b> ${esc(i.cast)}</div>` : '')}
       ${seasons.length ? `<div class="seasons">${seasons.map(s => `<button class="chip" data-season="${esc(s)}">Seizoen ${esc(s)}</button>`).join('')}</div><div class="episodes"></div>` : '<p class="muted">Geen afleveringen gevonden.</p>'}
     </div>`;
   heroArt($('#sheetCard .sheet-hero'), backdrops, it.i || i.cover, 700);

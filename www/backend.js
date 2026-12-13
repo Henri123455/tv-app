@@ -9,7 +9,7 @@ const NATIVE = !!(window.Capacitor && window.Capacitor.isNativePlatform && windo
 if (!NATIVE && !/[?&]app\b/.test(location.search)) return;
 
 const TTL = 30 * 60 * 1000;
-const LIST_TTL = 12 * 3600e3; // twee keer per dag kijken of er nieuwe films/series zijn (vroeger elk uur: dan gingen er steeds ~60 lijsten opnieuw de deur uit)
+const LIST_TTL = 24 * 3600e3; // één keer per dag kijken of er nieuwe films/series zijn
 const realFetch = window.fetch.bind(window); // in de app: native (geen CORS- of http-blokkade)
 
 // Opslag: kleine dingen in localStorage, grote lijsten in IndexedDB

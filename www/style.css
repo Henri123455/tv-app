@@ -1269,3 +1269,36 @@ input, textarea, [contenteditable], code { -webkit-user-select: text; user-selec
 @keyframes acb { 0%, 100% { transform: scaleY(.25); } 50% { transform: scaleY(1); } }
 .player.audio-only.idle .p-ui { opacity: 1; cursor: default; }
 @media (prefers-reduced-motion: reduce) { .ac-bars i { animation: none; transform: scaleY(.6); } }
+
+/* Beschrijving onder een balk (film/serie): dicht = overal even groot, tik = open */
+.plot-box { margin: 0 0 18px; border-radius: 14px; background: rgba(255,255,255,.07); box-shadow: inset 0 0 0 .5px rgba(255,255,255,.1); overflow: hidden; }
+.plot-bar { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 13px 16px; font-size: 15px; font-weight: 600; color: inherit; text-align: left; }
+.plot-bar svg { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; opacity: .7; transition: transform .3s var(--ease); }
+.plot-box.open .plot-bar svg { transform: rotate(180deg); }
+.plot-box .plot-more { display: block; max-height: 0; overflow: hidden; transition: max-height .35s var(--ease); padding: 0 16px; }
+.plot-box.open .plot-more { max-height: 900px; padding-bottom: 14px; }
+.sheet-body .plot-box p.plot { margin: 0 0 10px; }
+.plot-box .credits { margin: 0; }
+[data-theme="light"] .plot-box { background: rgba(0,0,0,.05); box-shadow: inset 0 0 0 .5px rgba(0,0,0,.08); }
+
+/* Verder kijken / Recent bekeken: kruisje om een titel weg te halen */
+.rm-badge { position: absolute; top: 7px; right: 7px; width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; background: rgba(0,0,0,.55); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); z-index: 2; color: #fff; }
+.rm-badge svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; }
+
+/* Live-banner: zenderlogo groot bovenin, met een vervaagde versie als achtergrond (net als de filmposter) */
+.hero-slide.logo-slide .hero-bg { transform: none; }
+.hero-logo { position: absolute; z-index: 1; right: calc(var(--gutter) + 3vw); top: 50%; transform: translateY(-50%); width: min(36vw, 460px); max-height: 56%; object-fit: contain; border-radius: 18px;
+  box-shadow: 0 30px 80px rgba(0,0,0,.55); image-rendering: auto; }
+@media (max-width: 760px) {
+  /* Lager dan bij films: onder de banner passen twee rijen zenders */
+  .live-hero { height: 46vh; min-height: 360px; max-height: 420px; }
+  .live-hero .hero-slide { padding-bottom: 30px; }
+  .live-hero .hero-dots { bottom: 14px !important; }
+  .live-hero h1 { font-size: 26px; margin: 6px 0 8px; -webkit-line-clamp: 1; line-clamp: 1; }
+  .live-hero .hero-text > p { display: none; }
+  .live-hero .hero-actions { flex-wrap: nowrap; }
+  .sport-hero { padding: 0 14px; font-size: 14px; white-space: nowrap; }
+  .sport-hero svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; }
+  .live-hero p { -webkit-line-clamp: 1; margin-bottom: 14px; font-size: 14px; }
+  .hero-logo { right: 50%; top: max(44px, calc(env(safe-area-inset-top) + 32px)); transform: translateX(50%); width: 54vw; max-width: 250px; max-height: 34%; border-radius: 14px; }
+}
