@@ -161,7 +161,7 @@ function slim(type, x) {
   if (type === 'live') return { id: x.stream_id, n: cleanName(x.name), i: x.stream_icon || '', c: String(x.category_id), raw: x.name, ...(Number(x.tv_archive) === 1 ? { ar: Number(x.tv_archive_duration) || 1 } : {}) };
   const extra = { lg: langTag(x.name), ...(/\bHQ\b/i.test(x.name) ? { hq: 1 } : {}) };
   if (type === 'vod') return { id: x.stream_id, n: cleanName(x.name).replace(/\s+HQ\b/i, '').replace(/\s*\.$/, ''), i: fixIcon(x.stream_icon), c: String(x.category_id), r: Number(x.rating) || 0, e: x.container_extension || 'mp4', a: Number(x.added) || 0, ...extra };
-  return { id: x.series_id, n: cleanName(x.name).replace(/^\[[^\]]*\]\s*/, '').replace(/\s*\.$/, ''), i: fixIcon(x.cover), c: String(x.category_id), r: Number(x.rating) || 0, b: (x.backdrop_path || [])[0] || '', p: x.plot || '', y: (x.releaseDate || x.release_date || '').slice(0, 4), a: Number(x.last_modified) || 0, ...extra };
+  return { id: x.series_id, n: cleanName(x.name).replace(/^\[[^\]]*\]\s*/, '').replace(/\s*\.$/, ''), i: fixIcon(x.cover), c: String(x.category_id), r: Number(x.rating) || 0, b: (x.backdrop_path || [])[0] || '', p: x.plot || '', ...(x.genre ? { g: String(x.genre).slice(0, 60) } : {}), y: (x.releaseDate || x.release_date || '').slice(0, 4), a: Number(x.last_modified) || 0, ...extra };
 }
 
 async function list(type, cat) {
@@ -1392,6 +1392,9 @@ const CAT_GENRES = {
   romantiek: /ROMAN|ROMATIK|WITHLOVE|HALLMARK/, anime: /ANIME|MANGA|JAPANIME/, sport: /SPORT|UFC|FIGHT|\bF1\b|PPV|ESPN/,
   muziek: /CONCERT|MUSIC|SPECTACLE/, kerst: /KERST|X ?MAS|NOËL|NOEL|SINTERKLAAS/, oorlog: /KRIEG|WAR\b|RATNI/,
 };
+// Genre dat de aanbieder zelf bij een serie zet (voor nieuwe titels die JustWatch nog niet kent)
+const PROV_GENRES = { docu: /DOCU/i, kids: /ANIMA|FAMIL|KIDS|KINDER/i, actie: /ACTION|ACTIE|AVONTUUR|ADVENTURE/i, komedie: /COM[EÉ]D|KOMEDIE/i, horror: /HORROR/i, thriller: /THRILLER/i, misdaad: /CRIME|MISDAAD|MYSTER/i, romantiek: /ROMAN/i, oorlog: /\bWAR\b|OORLOG/i };
+const DOCU_PLOT = /documentaire|docuserie|docu-serie|getuigenissen|archiefbeelden|documentary|docuseries/i;
 const NL_SPOKEN = /NL GESPROKEN|\bNL DUB|VLAAMS|\bNL AUDIO/i, NL_SPOKEN_CAT = /GESPROKEN|NPO|VTM|STREAMZ|BELGIUM/i;
 // Landen in de keuzelijst (Zoeken): Nederland, België en westerse landen. Arabisch, Turks, Indiaas enz. niet apart
 // (wat daarvan populair is staat toch in de Nederlandse/Engelse lijsten)
@@ -1457,6 +1460,13 @@ async function browse(land, genre) {
       pick = pool.filter(x => { const j = want.get(popKey(x.n)); if (!j) return false; const y = nameYear(x.n); return !y || !j.y || Math.abs(y - j.y) <= 1; });
       // Categorie die het al zegt (Kids, Docu...). Bij Nederland alleen wat Nederlands gesproken is
       if (catRe) pick = pick.concat(pool.filter(x => catFits(x) && (!NL || NL_SPOKEN.test(x.n))));
+      // Nieuw en (nog) niet bij JustWatch: wat de aanbieder zelf als die soort aanmerkt. Bij Nederland niet wat
+      // JustWatch wél kent als buitenlandse titel van die soort (dan is het geen Nederlandse)
+      const pg = PROV_GENRES[genre];
+      if (pg && t === 'series') {
+        const foreign = NL ? new Set((await both({ genres: jwg })).filter(j => j.t === t).flatMap(j => [j.n, j.o]).filter(Boolean).map(popKey)) : new Set();
+        pick = pick.concat(pool.filter(x => (x.g ? pg.test(x.g) : genre === 'docu' && DOCU_PLOT.test(x.p || '')) && !foreign.has(popKey(x.n)) && !want.has(popKey(x.n))));
+      }
       if (!genre && land === 'NL') pick = pick.concat(pool.filter(x => NL_SPOKEN.test(x.n) || NL_SPOKEN_CAT.test(catById.get(x.c)?.name || '')));
     } else pick = genre ? pool.filter(catFits) : pool;
     // Zelfde titel in meerdere versies: één (de beste)
