@@ -272,8 +272,9 @@ async function route(url, init) {
   }
   if (p === '/api/browse') return browse(q.land, q.genre);
   if (p === '/api/search' || p === '/api/suggest') {
-    // Zoeken in alle zenders en alle Nederlandse films/series (die staan al op de telefoon).
-    // De complete buitenlandse lijst (129.000 films) halen we hier bewust níet op: te zwaar voor een telefoon.
+    // Zoeken in alle zenders en álle films/series. De complete lijst (één verzoek per soort, 1 dag bewaard) komt bij
+    // de eerste zoekopdracht op de achtergrond binnen; tot die er is zoeken we in de Nederlandse lijst.
+    for (const t of ['vod', 'series']) if (!fullReady[t] && !fullLoading[t] && !braked()) loadFull(t).then(() => searchCache.clear(), () => {});
     const sort = p === '/api/search' ? (q.sort || 'match') : 'match';
     const key = sort + '|' + fold(q.q || '').trim();
     if (!searchCache.has(key)) { searchCache.set(key, search(q.q, sort)); if (searchCache.size > 40) searchCache.delete(searchCache.keys().next().value); }

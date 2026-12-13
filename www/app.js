@@ -1108,7 +1108,9 @@ const BROWSE_GENRES = [
 const BROWSE_EN = ['ALL', 'US', 'UK', 'GB', 'EN'];
 const browseLand = code => BROWSE_EN.includes(code) ? 'EN' : code;
 const browseLandName = c => c === 'EN' ? 'Engels' : c === 'NL' ? 'Nederland' : countryName(c);
-const BROWSE_ORDER = ['NL', 'BE', 'EN', 'DE', 'FR', 'TR', 'ES'];
+const BROWSE_ORDER = ['NL', 'BE', 'EN', 'DE', 'FR', 'ES', 'IT', 'PT'];
+// Alleen westerse landen in de keuzelijst (Arabisch, Turks, Indiaas enz. niet: wat daarvan populair is staat in NL/Engels)
+const BROWSE_LANDS = new Set(['NL', 'BE', 'EN', 'DE', 'FR', 'ES', 'IT', 'PT', 'PL', 'GR', 'DK', 'NO', 'SW', 'SE', 'SCAN', 'BR']);
 async function renderBrowsePanel(box) {
   // Land + soort, resultaten net als bij zoeken: per groep de beste paar, de rest achter "Alles laten zien".
   // Eerst zenders, dan series, dan films; een groep zonder resultaat komt er niet bij.
@@ -1122,7 +1124,7 @@ async function renderBrowsePanel(box) {
   let seq = 0;
   const chips = async () => {
     const all = await Promise.all(['live', 'series', 'vod'].map(t => getCats(t).catch(() => [])));
-    const lands = [...new Set(all.flat().map(c => browseLand(c.code)).filter(c => c && c !== 'OVERIG'))]
+    const lands = [...new Set(all.flat().map(c => browseLand(c.code)).filter(c => BROWSE_LANDS.has(c)))]
       .sort((a, b) => ((BROWSE_ORDER.indexOf(a) + 1) || 99) - ((BROWSE_ORDER.indexOf(b) + 1) || 99) || browseLandName(a).localeCompare(browseLandName(b)));
     if (lands.length && !lands.includes(st.land)) st.land = lands[0];
     $('[data-lands]', box).innerHTML = lands.map(l => `<button class="chip ${l === st.land ? 'active' : ''}" data-bl="${esc(l)}">${esc(browseLandName(l))}</button>`).join('');
@@ -1130,17 +1132,19 @@ async function renderBrowsePanel(box) {
     const act = $('[data-lands] .active', box);
     if (act) act.parentElement.scrollLeft = act.offsetLeft - 20;
   };
-  const draw = async () => {
+  const draw = async quiet => {
     store.set('browse', { land: st.land, genre: st.genre });
     $$('[data-bl]', box).forEach(b => b.classList.toggle('active', b.dataset.bl === st.land));
     $$('[data-bg]', box).forEach(b => b.classList.toggle('active', b.dataset.bg === st.genre));
     const my = ++seq;
-    rows.innerHTML = '<div class="empty"><p>Laden…</p></div>';
+    if (!quiet) rows.innerHTML = '<div class="empty"><p>Laden…</p></div>';
     let r;
     try { r = await api(`/api/browse?land=${encodeURIComponent(st.land)}&genre=${encodeURIComponent(st.genre)}`); } catch { if (my === seq) rows.innerHTML = '<div class="empty"><p>Even geen verbinding.</p></div>'; return; }
     if (my !== seq || !box.isConnected) return;
     const label = browseLandName(st.land) + (st.genre ? ' · ' + GENRES.find(g => g[0] === st.genre)[1] : '');
-    if (!resultsInto(rows, r, label)) rows.innerHTML = `<div class="empty"><h3>Niets gevonden</h3><p>Probeer een ander land of een andere soort.</p></div>`;
+    if (!resultsInto(rows, r, label)) rows.innerHTML = r.more ? '<div class="empty"><p>Laden… de eerste keer duurt dit even.</p></div>' : `<div class="empty"><h3>Niets gevonden</h3><p>Probeer een ander land of een andere soort.</p></div>`;
+    // Nog niet alle lijsten van dit land binnen: rustig verder laden en dan bijwerken
+    if (r.more) setTimeout(() => { if (my === seq && box.isConnected && !rows.closest('[hidden]')) draw(true); }, 15000);
   };
   box.onclick = e => {
     const l = e.target.closest('[data-bl]'), gg = e.target.closest('[data-bg]');

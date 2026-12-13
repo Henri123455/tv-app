@@ -787,6 +787,7 @@ async function top10(type) {
   return out;
 }
 
+const SEARCH_SKIP = new Set(['AR', 'TR', 'IN', 'IR', 'SO', 'AL', 'KO', 'ASIA', 'RUS', 'SR', 'EXYU']);
 async function search(query, sort = 'match') {
   const needle = fold(query).trim();
   const out = { live: [], vod: [], series: [] };
@@ -797,6 +798,8 @@ async function search(query, sort = 'match') {
     const idx = searchIndex(t, all);
     let found = [];
     idx.names.forEach((n, i) => { const s = matchFolded(n, needle); if (s) found.push([i, s]); });
+    // Films/series uit Arabische, Turkse, Indiase enz. categorieën niet (populaire titels staan ook in de NL/Engelse lijsten)
+    if (t !== 'live') found = found.filter(([i]) => !SEARCH_SKIP.has(catById.get(all[i].c)?.code));
     // Weinig of niets gevonden? Dan ook met tikfouten zoeken
     if (found.length < 8) {
       const have = new Set(found.map(([i]) => i));
@@ -1390,11 +1393,14 @@ const CAT_GENRES = {
   muziek: /CONCERT|MUSIC|SPECTACLE/, kerst: /KERST|X ?MAS|NOËL|NOEL|SINTERKLAAS/, oorlog: /KRIEG|WAR\b|RATNI/,
 };
 const NL_SPOKEN = /NL GESPROKEN|\bNL DUB|VLAAMS|\bNL AUDIO/i, NL_SPOKEN_CAT = /GESPROKEN|NPO|VTM|STREAMZ|BELGIUM/i;
+// Landen in de keuzelijst (Zoeken): Nederland, België en westerse landen. Arabisch, Turks, Indiaas enz. niet apart
+// (wat daarvan populair is staat toch in de Nederlandse/Engelse lijsten)
+const BROWSE_LANDS = ['NL', 'BE', 'EN', 'DE', 'FR', 'ES', 'IT', 'PT', 'PL', 'GR', 'DK', 'NO', 'SW', 'SE', 'SCAN', 'BR'];
 const browseLandOf = code => ['ALL', 'US', 'UK', 'GB', 'EN'].includes(code) ? 'EN' : code;
 const JW_LIST = `query L($f: TitleFilter, $a: String) { popularTitles(country: NL, first: 100, after: $a, sortBy: POPULAR, filter: $f) {
   pageInfo { endCursor hasNextPage } edges { node { objectType content(country: NL, language: "nl") { title originalTitle originalReleaseYear genres { shortName } } } } } }`;
-// Docu's staan vaak niet in de top: daar dieper zoeken (1 dag bewaard)
-function jwList(filter, pages = filter.genres?.includes('doc') ? 25 : 10) {
+// Diep zoeken (1 dag bewaard): Nederlandse producties helemaal, soorten de populairste ~3000-4000
+function jwList(filter, pages = filter.productionCountries || filter.genres?.includes('doc') ? 40 : 30) {
   return cached('jw:' + JSON.stringify(filter), async () => {
     const out = []; let a = null;
     for (let i = 0; i < pages; i++) {
@@ -1431,15 +1437,18 @@ async function browse(land, genre) {
       if (genre && (!catRe || genre === 'docu')) continue;
       const all = await list('live').catch(() => []);
       const entries = all.filter(x => catById.has(x.c) && (!genre || catFits(x))).map(x => ({ x, cat: catById.get(x.c) }));
-      out.live = mergeChannels(entries).map(m => ({ ...m.item, v: viewTrend('live:' + m.item.id) })).sort((a, b) => b.v - a.v).slice(0, 300);
+      out.live = mergeChannels(entries).map(m => ({ ...m.item, v: viewTrend('live:' + m.item.id) })).sort((a, b) => b.v - a.v).slice(0, 1500);
       continue;
     }
     // Nederland: de Nederlandse lijst (die staat al klaar). Ander land: de categorieën van dat land (soort eerst, hooguit 5)
     let pool;
     if (land === 'NL') pool = (await list(t).catch(() => [])).filter(x => catById.has(x.c));
     else {
-      const ids = cats.slice().sort((a, b) => (catRe && catRe.test(b.name.toUpperCase()) ? 1 : 0) - (catRe && catRe.test(a.name.toUpperCase()) ? 1 : 0)).slice(0, 5).map(c => c.id);
-      pool = (await Promise.all(ids.map(id => (typeof fetchList === 'function' ? fetchList(t, id) : list(t, id)).catch(() => [])))).flat();
+      const ids = cats.slice().sort((a, b) => (catRe && catRe.test(b.name.toUpperCase()) ? 1 : 0) - (catRe && catRe.test(a.name.toUpperCase()) ? 1 : 0)).map(c => c.id);
+      const ps = ids.map(id => (typeof fetchList === 'function' ? fetchList(t, id) : list(t, id)).catch(() => []));
+      const all = await Promise.race([Promise.all(ps), new Promise(r => setTimeout(() => r(null), 8000))]);
+      if (all) pool = all.flat();
+      else { out.more = true; pool = (await Promise.all(ps.map(p => Promise.race([p, Promise.resolve(null)])))).filter(Boolean).flat(); }
     }
     let pick;
     if (jw) {
@@ -1453,7 +1462,7 @@ async function browse(land, genre) {
     // Zelfde titel in meerdere versies: één (de beste)
     const nlSet = await nlCatSet(t), groups = new Map();
     for (const x of pick) { const k = titleKey(x.n); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(x); }
-    out[t] = byPop(t, [...groups.values()].map(v => bestVersion(v, nlSet))).slice(0, 300);
+    out[t] = byPop(t, [...groups.values()].map(v => bestVersion(v, nlSet))).slice(0, 3000);
   }
   return out;
 }
@@ -1732,8 +1741,9 @@ async function route(url, init) {
   }
   if (p === '/api/browse') return browse(q.land, q.genre);
   if (p === '/api/search' || p === '/api/suggest') {
-    // Zoeken in alle zenders en alle Nederlandse films/series (die staan al op de telefoon).
-    // De complete buitenlandse lijst (129.000 films) halen we hier bewust níet op: te zwaar voor een telefoon.
+    // Zoeken in alle zenders en álle films/series. De complete lijst (één verzoek per soort, 1 dag bewaard) komt bij
+    // de eerste zoekopdracht op de achtergrond binnen; tot die er is zoeken we in de Nederlandse lijst.
+    for (const t of ['vod', 'series']) if (!fullReady[t] && !fullLoading[t] && !braked()) loadFull(t).then(() => searchCache.clear(), () => {});
     const sort = p === '/api/search' ? (q.sort || 'match') : 'match';
     const key = sort + '|' + fold(q.q || '').trim();
     if (!searchCache.has(key)) { searchCache.set(key, search(q.q, sort)); if (searchCache.size > 40) searchCache.delete(searchCache.keys().next().value); }
