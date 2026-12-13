@@ -377,6 +377,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     }
     static var liveSmoothSince = Date()
     private static var lastBoost = Date.distantPast
+    private static var stalls: [Date] = [] // recente haperingen (een enkele zegt niets)
     static var liveCaching: Int { liveSteps[min(liveLevel, liveSteps.count - 1)] }
     private var stallTimer: Timer?
     private var stallLastT: Int32 = -1
@@ -403,10 +404,14 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         guard stallSecs == 2 else { return }
         // Beeld staat 2 s stil: meer voorraad en meteen opnieuw verbinden (het haperde toch al)
         Self.liveSmoothSince = Date()
-        // Hooguit eens per minuut opnieuw verbinden (anders zelf een bron van onrust)
+        // Eén keer haperen (een enkele stilte van de aanbieder) zegt niets: VLC vult zijn voorraad dan zelf weer aan.
+        // Pas bij een tweede keer binnen 10 minuten meer voorraad. Hooguit eens per minuut opnieuw verbinden.
+        Self.stalls = Self.stalls.filter { Date().timeIntervalSince($0) < 600 } + [Date()]
+        guard Self.stalls.count >= 2 else { return }
         guard Self.liveLevel < Self.liveSteps.count - 1, Date().timeIntervalSince(Self.lastBoost) > 60, let u = player.media?.url, let media = VLCMedia(url: u) else { return }
         Self.liveLevel += 1
         Self.lastBoost = Date()
+        Self.stalls = []
         showHint("Even meer voorraad, zodat het niet hapert")
         media.addOption(":network-caching=\(Self.liveCaching)")
         media.addOption(":adaptive-logic=highest")

@@ -1816,19 +1816,38 @@ async function startStage() {
   // juiste plek, daarna nooit meer springen
   video.addEventListener('canplay', () => { const b = video.buffered; if (P.ts === pl && b.length && b.end(b.length - 1) - video.currentTime > T + 2) video.currentTime = b.end(b.length - 1) - T; }, { once: true });
   pl.on(mpegts.Events.ERROR, () => fallback());
-  video.play().catch(() => {});
+  P.userPaused = false;
+  liveGate(pl);
 }
-// Voorraad bij live: 2,5 s; hapert het, dan de volgende keer 4 of 6 s. Na 10 minuten zonder haperen weer een stap terug
+// Pas beginnen (of na een hapering verder) als de voorraad er is: dan vangt hij een korte stilte van de aanbieder
+// op zonder stil te staan. Getest met 1,5 s gaten om de 20 s: geen enkele stilstand, steeds ~2,5 s achter live.
+function liveGate(pl) {
+  if (P.liveGate === pl || P.userPaused) return;
+  const T = liveTarget(), t0 = Date.now();
+  P.liveGate = pl; P.bufPaused = true; video.pause(); setLoading(true);
+  const t = setInterval(() => {
+    const gone = P.ts !== pl || playerEl.hidden;
+    if (gone || ahead() >= T || (video.buffered.length && Date.now() - t0 > 6000)) {
+      clearInterval(t); if (P.liveGate !== pl) return; P.liveGate = null; P.bufPaused = false;
+      if (!gone) video.play().catch(() => playerEl.classList.add('paused'));
+    }
+  }, 200);
+}
+// Voorraad bij live: 2,5 s; hapert het twee keer binnen 10 minuten, dan de volgende keer 4 of 6 s. Na 10 minuten zonder haperen weer een stap terug
 const LIVE_T = [2.5, 4, 6];
 function liveTarget() {
   const l = store.get('liveLvl', { v: 0, t: 0 });
   if (l.v > 0 && Date.now() - l.t > 600e3) { l.v--; l.t = Date.now(); store.set('liveLvl', l); }
   return LIVE_T[Math.min(l.v, LIVE_T.length - 1)];
 }
+// Eén keer haperen zegt niets (een enkele stilte van de aanbieder): pas bij een tweede keer binnen 10 minuten meer voorraad
 function liveStalled() {
-  const l = store.get('liveLvl', { v: 0, t: 0 });
-  if (Date.now() - l.t < 60e3) { l.t = Date.now(); store.set('liveLvl', l); return; }
-  l.v = Math.min(LIVE_T.length - 1, l.v + 1); l.t = Date.now(); store.set('liveLvl', l);
+  const l = store.get('liveLvl', { v: 0, t: 0 }), now = Date.now();
+  const recent = (l.s || []).filter(x => now - x < 600e3);
+  if (recent.length && now - recent[recent.length - 1] < 30e3) return; // dezelfde hapering
+  recent.push(now); l.s = recent.slice(-5); l.t = now;
+  if (recent.length >= 2) { l.v = Math.min(LIVE_T.length - 1, l.v + 1); l.s = []; }
+  store.set('liveLvl', l);
 }
 function fallback() {
   if (playerEl.hidden) return; // zelf gesloten: geen andere bron proberen
@@ -2021,7 +2040,7 @@ function holdForBuffer() {
   }, 400);
   P.bufPaused = true; P.userPaused = false; video.pause(); setLoading(true);
 }
-video.addEventListener('waiting', () => { setLoading(true); if (P.live && P.ts && P.liveT0 && Date.now() - P.liveT0 > 8000) liveStalled(); if (video.currentTime > 0.5 || P.offset) holdForBuffer(); });
+video.addEventListener('waiting', () => { setLoading(true); if (P.live && P.ts && P.liveT0 && Date.now() - P.liveT0 > 8000) liveStalled(); if (P.live && P.ts && video.currentTime > 0.5) liveGate(P.ts); if (video.currentTime > 0.5 || P.offset) holdForBuffer(); });
 video.addEventListener('playing', () => { P.playedSrc = P.src; if (P.live && !P.liveT0) P.liveT0 = Date.now(); setLoading(false); playerEl.classList.remove('paused'); P.tries = 0; startStats(); });
 video.addEventListener('canplay', () => setLoading(false));
 video.addEventListener('pause', () => { if (P.bufPaused) return setLoading(true); P.userPaused = true; P.pausedAt = Date.now(); playerEl.classList.add('paused'); poke(); });
