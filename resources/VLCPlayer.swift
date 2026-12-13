@@ -368,8 +368,46 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private var casting = false
     private let airplay = AVRoutePickerView()
     private let airplayButton = UIButton(type: .system)
-    // Live iets meer voorraad (minder haperen bij een drukke aanbieder), films starten sneller
-    static let liveCaching = 4000
+    // Live zo live mogelijk: eerst een kleine voorraad (1,5 s). Hapert het beeld, dan pas meer voorraad (3 s, dan 5 s);
+    // na 10 minuten zonder haperen gaat de volgende zender weer een stapje terug. (Henri, 2026-12-13)
+    static let liveSteps = [1500, 3000, 5000]
+    static var liveLevel = 0
+    static var liveSmoothSince = Date()
+    static var liveCaching: Int { liveSteps[min(liveLevel, liveSteps.count - 1)] }
+    private var stallTimer: Timer?
+    private var stallLastT: Int32 = -1
+    private var stallSecs = 0
+    private func watchStalls() {
+        guard live else { return }
+        stallTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] t in
+            guard let self = self, !self.finished else { t.invalidate(); return }
+            self.stallTick()
+        }
+    }
+    private func stallTick() {
+        // Alleen tijdens gewoon live kijken: niet net gestart/gewisseld, niet zelf gepauzeerd, niet op de tv
+        guard everPlayed, !casting, pausedAt == nil, Date() > ignoreStopUntil.addingTimeInterval(3) else { stallSecs = 0; stallLastT = -1; return }
+        let now = player.time.intValue
+        if now != stallLastT { stallLastT = now; stallSecs = 0 } else { stallSecs += 1 }
+        if stallSecs == 0 {
+            if Self.liveLevel > 0, Date().timeIntervalSince(Self.liveSmoothSince) > 600 { Self.liveLevel -= 1; Self.liveSmoothSince = Date() }
+            return
+        }
+        guard stallSecs == 2 else { return }
+        // Beeld staat 2 s stil: meer voorraad en meteen opnieuw verbinden (het haperde toch al)
+        Self.liveSmoothSince = Date()
+        guard Self.liveLevel < Self.liveSteps.count - 1, let u = player.media?.url, let media = VLCMedia(url: u) else { return }
+        Self.liveLevel += 1
+        showHint("Even meer voorraad, zodat het niet hapert")
+        media.addOption(":network-caching=\(Self.liveCaching)")
+        media.addOption(":adaptive-logic=highest")
+        Self.audioOptions(media)
+        audioChecked = false
+        ignoreStopUntil = Date().addingTimeInterval(3)
+        stallSecs = 0; stallLastT = -1
+        player.media = media
+        player.play()
+    }
     // Geluid: Dolby (AC-3/E-AC-3) zonder "nachtstand"-compressie, zodat het voller en levendiger klinkt
     static func audioOptions(_ m: VLCMedia) {
         m.addOption(":avcodec-options={drc_scale=0}")
@@ -769,6 +807,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         if start > 1 { media.addOption(":start-time=\(Int(start))") }
         player.media = media
         player.drawable = videoView
+        watchStalls()
         player.delegate = self
         spinner.startAnimating()
         player.play()
