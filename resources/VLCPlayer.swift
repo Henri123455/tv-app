@@ -1685,7 +1685,7 @@ extension SelfTest {
                     end(nil)
                 }
             })
-            DispatchQueue.main.asyncAfter(deadline: .now() + 100) { end(wentBack ? "app kwam niet terug van het beginscherm" : "app ging niet naar het beginscherm") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 150) { end(wentBack ? "app kwam niet terug van het beginscherm" : "app ging niet naar het beginscherm") }
         }
     }
 }

@@ -1295,7 +1295,8 @@ async function connDetail() {
     // telt een eigen verbinding soms even dubbel (net gestart, doorgespoeld, nieuw film-adres)
     const raw = prov == null ? 0 : Math.max(0, prov - own - lin), kk = accId(a), seen = othersSeen.get(kk);
     if (!raw) othersSeen.delete(kk); else if (!seen) othersSeen.set(kk, { t0: t });
-    const others = raw && seen && t - seen.t0 >= 20000 ? raw : 0;
+    // Speelt dit apparaat zelf niets af (en net ook niet), dan kan er niets dubbel geteld zijn: meteen tonen
+    const others = raw && (own + lin === 0 || (seen && t - seen.t0 >= 20000)) ? raw : 0;
     return { k: order.indexOf(a), name: a.name || a.username, max, own, others, linger: ownLingerUntil(a), known: prov != null, age: t ? Math.round((now - t) / 1000) : null };
   };
   const list = [view(p0, u0)];
