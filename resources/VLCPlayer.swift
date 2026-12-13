@@ -67,7 +67,17 @@ public class VLCPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "subtitlePref", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setSubs", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setSegments", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setInfo", returnType: CAPPluginReturnPromise),
     ]
+
+    // Regel onder de zendernaam (zoals op de pc): "Nu: programma · 20:00"
+    @objc func setInfo(_ call: CAPPluginCall) {
+        let sub = call.getString("sub") ?? ""
+        DispatchQueue.main.async {
+            if let vc = VLCPlayerViewController.current { vc.setInfo(sub) } else { VLCPlayerViewController.pendingSub = sub }
+            call.resolve()
+        }
+    }
 
     // Precieze tijden van recap, intro en aftiteling voor de aflevering die nu start (TheIntroDB + IntroDB)
     @objc func setSegments(_ call: CAPPluginCall) {
@@ -141,6 +151,7 @@ public class VLCPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
         let run = call.getInt("run") ?? 0
         let duration = call.getDouble("duration") ?? 0
         DispatchQueue.main.async {
+            VLCPlayerViewController.pendingSub = ""
             let vc = VLCPlayerViewController(url: url, title: title, start: start, live: live)
             vc.knownDuration = duration
             vc.series = series
@@ -207,6 +218,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     var onReload: ((Double) -> Void)? // opnieuw openen op deze plek (bijv. na andere ondertitelgrootte)
     static weak var current: VLCPlayerViewController?
     static var lastSubs: (run: Int, subs: [String: URL])?
+    static var pendingSub = ""
     static var lastSegs: (run: Int, segs: Segments)?
     var playRun = 0
 
@@ -256,7 +268,29 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         }
     }
     private let titleLabel = UILabel()
+    private let subLabel = UILabel()       // "Nu: programma" (live)
+    private let qualityLabel = UILabel()   // "1080p · 50 fps" rechtsboven
+    private let topShade = CAGradientLayer(), bottomShade = CAGradientLayer()
+    private let prevCh = UIButton(type: .system), nextCh = UIButton(type: .system)
     private let settingsButton = UIButton(type: .system)
+    func setInfo(_ s: String) { subLabel.text = s; subLabel.isHidden = s.isEmpty }
+    // Rond glazen knopje (zoals op de pc)
+    private func glass(_ v: UIView, _ d: CGFloat = 44) {
+        v.backgroundColor = UIColor(white: 1, alpha: 0.16)
+        v.layer.cornerRadius = d / 2
+        v.layer.borderWidth = 0.5
+        v.layer.borderColor = UIColor(white: 1, alpha: 0.22).cgColor
+    }
+    private func updateQuality() {
+        guard let v = (player.videoTracks.first(where: { $0.isSelected }) ?? player.videoTracks.first)?.video, v.height > 0 else { qualityLabel.isHidden = true; return }
+        let h = Int(v.height), fr = Double(v.frameRate), fd = Double(v.frameRateDenominator)
+        let fps = fr > 0 && fd > 0 ? Int((fr / fd).rounded()) : 0
+        let res = h >= 2000 ? "4K" : h >= 1000 ? "1080p" : h >= 700 ? "720p" : "\(h)p"
+        qualityLabel.text = fps > 0 ? "  \(res) · \(fps) fps  " : "  \(res)  "
+        qualityLabel.isHidden = false
+    }
+    @objc private func zapPrev() { guard !casting else { return }; onZap?(-1) }
+    @objc private func zapNext() { guard !casting else { return }; onZap?(1) }
     private var sleepTimer: Timer?
     private var sleepUntil: Date?
 
@@ -311,6 +345,8 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     func switchTo(url newURL: URL, title: String) {
         guard !finished else { return }
         titleLabel.text = title
+        setInfo("")
+        qualityLabel.isHidden = true
         showHint(title)
         everPlayed = false; startChecked = false; subsApplied = false; lastBars = nil; audioChecked = false
         if cropped { player.setCropRatioWithNumerator(0, denominator: 0); cropped = false; crop = (0, 0, 0, 0) }
@@ -333,10 +369,11 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private let airplay = AVRoutePickerView()
     private let airplayButton = UIButton(type: .system)
     // Live iets meer voorraad (minder haperen bij een drukke aanbieder), films starten sneller
-    static let liveCaching = 2500
+    static let liveCaching = 4000
     // Geluid: Dolby (AC-3/E-AC-3) zonder "nachtstand"-compressie, zodat het voller en levendiger klinkt
     static func audioOptions(_ m: VLCMedia) {
         m.addOption(":avcodec-options={drc_scale=0}")
+        m.addOption(":http-reconnect")
         m.addOption(":no-a52-dynrng")
     }
     static let topIcon = UIImage.SymbolConfiguration(pointSize: 19, weight: .semibold)
@@ -456,10 +493,16 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
 
         controls.frame = view.bounds
         controls.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        controls.backgroundColor = UIColor.black.withAlphaComponent(0.35)
+        controls.backgroundColor = .clear
+        for (l, down) in [(topShade, true), (bottomShade, false)] {
+            let c = [UIColor.black.withAlphaComponent(0.7).cgColor, UIColor.black.withAlphaComponent(0).cgColor]
+            l.colors = down ? c : c.reversed()
+            controls.layer.insertSublayer(l, at: 0)
+        }
         view.addSubview(controls)
 
-        let close = symbolButton("xmark", size: 20, action: #selector(closeTapped))
+        let close = symbolButton("chevron.left", size: 18, action: #selector(closeTapped))
+        glass(close)
         let back = symbolButton("gobackward.10", size: 28, action: #selector(back10))
         let fwd = symbolButton("goforward.10", size: 28, action: #selector(forward10))
         setPlayIcon(playing: true)
@@ -470,6 +513,25 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         title.text = titleText
         title.textColor = .white
         title.font = .boldSystemFont(ofSize: 17)
+        subLabel.textColor = UIColor(white: 1, alpha: 0.75)
+        subLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        setInfo(Self.pendingSub)
+        let titleStack = UIStackView(arrangedSubviews: [title, subLabel])
+        titleStack.axis = .vertical
+        titleStack.spacing = 1
+        qualityLabel.textColor = .white
+        qualityLabel.font = .systemFont(ofSize: 12, weight: .bold)
+        qualityLabel.backgroundColor = UIColor(white: 1, alpha: 0.16)
+        qualityLabel.layer.cornerRadius = 12
+        qualityLabel.clipsToBounds = true
+        qualityLabel.isHidden = true
+        for (b, name, sel) in [(prevCh, "backward.end.fill", #selector(zapPrev)), (nextCh, "forward.end.fill", #selector(zapNext))] {
+            b.setImage(UIImage(systemName: name, withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)), for: .normal)
+            b.tintColor = .white
+            b.addTarget(self, action: sel, for: .touchUpInside)
+            glass(b)
+            b.isHidden = !live
+        }
 
         timeLabel.textColor = .white
         timeLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
@@ -547,7 +609,8 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
             castLabel.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -40),
         ])
         GCKCastContext.sharedInstance().sessionManager.add(self)
-        let pipButton = symbolButton("pip.enter", size: 19, action: #selector(pipTapped))
+        let pipButton = symbolButton("pip.enter", size: 17, action: #selector(pipTapped))
+        for v in [pipButton, settingsButton, subsButton, airplayButton, castSlot] as [UIView] { glass(v) }
         pipButton.isHidden = !AVPictureInPictureController.isPictureInPictureSupported()
         // Instellingen (tandwiel): slaaptimer en ondertitelgrootte
         settingsButton.setImage(UIImage(systemName: "gearshape", withConfiguration: Self.topIcon), for: .normal)
@@ -563,7 +626,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
                 view.addGestureRecognizer(sw)
             }
         }
-        for v in [close, back, fwd, playButton, title, timeLabel, slider, subsButton, airplay, airplayButton, pipButton, settingsButton] as [UIView] {
+        for v in [close, back, fwd, playButton, titleStack, qualityLabel, prevCh, nextCh, timeLabel, slider, subsButton, airplay, airplayButton, pipButton, settingsButton] as [UIView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             controls.addSubview(v)
         }
@@ -596,9 +659,12 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
             close.topAnchor.constraint(equalTo: g.topAnchor, constant: 12),
             close.widthAnchor.constraint(equalToConstant: 44),
             close.heightAnchor.constraint(equalToConstant: 44),
-            title.leadingAnchor.constraint(equalTo: close.trailingAnchor, constant: 12),
-            title.centerYAnchor.constraint(equalTo: close.centerYAnchor),
-            title.trailingAnchor.constraint(lessThanOrEqualTo: castSlot.leadingAnchor, constant: -16),
+            titleStack.leadingAnchor.constraint(equalTo: close.trailingAnchor, constant: 12),
+            titleStack.centerYAnchor.constraint(equalTo: close.centerYAnchor),
+            titleStack.trailingAnchor.constraint(lessThanOrEqualTo: qualityLabel.leadingAnchor, constant: -12),
+            qualityLabel.trailingAnchor.constraint(equalTo: castSlot.leadingAnchor, constant: -8),
+            qualityLabel.centerYAnchor.constraint(equalTo: close.centerYAnchor),
+            qualityLabel.heightAnchor.constraint(equalToConstant: 24),
             castSlot.trailingAnchor.constraint(equalTo: pipButton.leadingAnchor, constant: -4),
             castSlot.centerYAnchor.constraint(equalTo: close.centerYAnchor),
             castSlot.widthAnchor.constraint(equalToConstant: 44),
@@ -623,20 +689,45 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
             subsButton.centerYAnchor.constraint(equalTo: close.centerYAnchor),
             subsButton.widthAnchor.constraint(equalToConstant: 44),
             subsButton.heightAnchor.constraint(equalToConstant: 44),
-            playButton.centerXAnchor.constraint(equalTo: controls.centerXAnchor),
-            playButton.centerYAnchor.constraint(equalTo: controls.centerYAnchor),
             back.centerYAnchor.constraint(equalTo: playButton.centerYAnchor),
             back.trailingAnchor.constraint(equalTo: playButton.leadingAnchor, constant: -64),
             fwd.centerYAnchor.constraint(equalTo: playButton.centerYAnchor),
             fwd.leadingAnchor.constraint(equalTo: playButton.trailingAnchor, constant: 64),
             slider.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 20),
             slider.bottomAnchor.constraint(equalTo: g.bottomAnchor, constant: -16),
-            slider.trailingAnchor.constraint(equalTo: timeLabel.leadingAnchor, constant: -12),
-            timeLabel.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -20),
-            timeLabel.centerYAnchor.constraint(equalTo: slider.centerYAnchor),
             spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor),
         ])
+        if live {
+            // Live (zoals op de pc): linksonder vorige zender, pauze, volgende zender en het rode LIVE-label
+            glass(playButton, 52)
+            NSLayoutConstraint.activate([
+                prevCh.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 16),
+                prevCh.bottomAnchor.constraint(equalTo: g.bottomAnchor, constant: -14),
+                prevCh.widthAnchor.constraint(equalToConstant: 44),
+                prevCh.heightAnchor.constraint(equalToConstant: 44),
+                playButton.leadingAnchor.constraint(equalTo: prevCh.trailingAnchor, constant: 10),
+                playButton.centerYAnchor.constraint(equalTo: prevCh.centerYAnchor),
+                playButton.widthAnchor.constraint(equalToConstant: 52),
+                playButton.heightAnchor.constraint(equalToConstant: 52),
+                nextCh.leadingAnchor.constraint(equalTo: playButton.trailingAnchor, constant: 10),
+                nextCh.centerYAnchor.constraint(equalTo: prevCh.centerYAnchor),
+                nextCh.widthAnchor.constraint(equalToConstant: 44),
+                nextCh.heightAnchor.constraint(equalToConstant: 44),
+                timeLabel.leadingAnchor.constraint(equalTo: nextCh.trailingAnchor, constant: 14),
+                timeLabel.centerYAnchor.constraint(equalTo: prevCh.centerYAnchor),
+                timeLabel.heightAnchor.constraint(equalToConstant: 24),
+                slider.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -20),
+            ])
+        } else {
+            NSLayoutConstraint.activate([
+                playButton.centerXAnchor.constraint(equalTo: controls.centerXAnchor),
+                playButton.centerYAnchor.constraint(equalTo: controls.centerYAnchor),
+                slider.trailingAnchor.constraint(equalTo: timeLabel.leadingAnchor, constant: -12),
+                timeLabel.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -20),
+                timeLabel.centerYAnchor.constraint(equalTo: slider.centerYAnchor),
+            ])
+        }
 
         view.clipsToBounds = true
         hint.textColor = .white
@@ -693,6 +784,11 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     // Het hele beeld in de juiste verhouding (zwarte balken waar nodig), nooit uitgerekt of afgesneden
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        let w = view.bounds.width, h = view.bounds.height
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        topShade.frame = CGRect(x: 0, y: 0, width: w, height: min(150, h * 0.4))
+        bottomShade.frame = CGRect(x: 0, y: h - min(170, h * 0.45), width: w, height: min(170, h * 0.45))
+        CATransaction.commit()
         fitVideo()
     }
 
@@ -818,7 +914,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     }
 
     private func setPlayIcon(playing: Bool) {
-        playButton.setImage(UIImage(systemName: playing ? "pause.fill" : "play.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 44, weight: .semibold)), for: .normal)
+        playButton.setImage(UIImage(systemName: playing ? "pause.fill" : "play.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: live ? 20 : 44, weight: .semibold)), for: .normal)
     }
 
     // Doorspoelen: het doel onthouden tot VLC daar echt is. Zo springt de balk niet even terug, telt een tweede
@@ -1115,7 +1211,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     func mediaPlayerStateChanged(_ newState: VLCMediaPlayerState) {
         switch newState {
         case .opening: if !player.isPlaying { spinner.startAnimating() }
-        case .playing: spinner.stopAnimating(); everPlayed = true; fitVideo()
+        case .playing: spinner.stopAnimating(); everPlayed = true; fitVideo(); updateQuality()
         case .stopped where casting, .error where casting:
             break // speelt op de tv: de (gepauzeerde) telefoon-stream mag wegvallen
         case .stopped where Date() < ignoreStopUntil:
