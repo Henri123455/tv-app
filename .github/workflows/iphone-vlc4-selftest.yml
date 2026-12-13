@@ -67,6 +67,11 @@ jobs:
           /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName TV" $PL || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string TV" $PL
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.65.${{ github.run_number }}" $PL || true
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 650${{ github.run_number }}" $PL || true
+          # Alleen voor de zelftest: een eigen adres (tvselftest://), zodat de test de app weer naar voren kan halen
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" $PL || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0 dict" $PL
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" $PL
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string tvselftest" $PL
           ICON=ios/App/App/Assets.xcassets/AppIcon.appiconset
           rm -f $ICON/*
           cp resources/icon-1024.png $ICON/icon-1024.png
@@ -103,8 +108,8 @@ jobs:
               echo "[$t s] $st"
               case "$st" in
                 SHOT*) (xcrun simctl io "$DEV" screenshot "shots/$(echo "$st" | cut -c6-).png" > /dev/null 2>&1 &) ;;
-                GO_HOME) xcrun simctl launch "$DEV" com.apple.Preferences > /dev/null; sleep 4; xcrun simctl io "$DEV" screenshot shots/10b-beginscherm.png > /dev/null 2>&1; sleep 4; xcrun simctl launch "$DEV" nl.tvapp.speler > /dev/null ;;
-                COME_BACK) true ;;
+                GO_HOME) xcrun simctl launch "$DEV" com.apple.Preferences > /dev/null; sleep 4; xcrun simctl io "$DEV" screenshot shots/10b-beginscherm.png > /dev/null 2>&1 ;;
+                COME_BACK) xcrun simctl openurl "$DEV" tvselftest://terug || xcrun simctl launch "$DEV" nl.tvapp.speler > /dev/null ;;
                 DONE) break 2 ;;
               esac
             done

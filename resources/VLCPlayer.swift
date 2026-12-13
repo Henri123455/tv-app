@@ -500,6 +500,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private var hideTimer: Timer?
     private var seeking = false
     private var finished = false
+    var isFinished: Bool { finished } // voor de zelftest
     private var everPlayed = false
 
     // Live tv: geen tijdbalk of tijden (die sloegen nergens op, bijv. "0:50 / 0:59"), maar gewoon "LIVE"
@@ -1629,12 +1630,17 @@ extension SelfTest {
                 if AVPictureInPictureController.isPictureInPictureSupported() {
                     check("wegvegen: zwevend venster, speler loopt door", exits.count == before, "exits=\(exits.count - before)")
                 } else {
-                    check("wegvegen zonder beeld-in-beeld: speler stopt netjes (scherm vrij)", exits.count == before + 1 && exits.last?.2 == true, "exits=\(exits.count - before)")
+                    // Op de achtergrond stopt de speler meteen (verbinding dicht = scherm vrij); de melding aan de app
+                    // volgt pas als de app weer voorgrond krijgt (iOS rondt het sluiten dan pas af)
+                    check("wegvegen zonder beeld-in-beeld: speler stopt meteen (scherm vrij)", vc.isFinished, "gestopt=\(vc.isFinished)")
                 }
                 step("COME_BACK")
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 22) {
                 check("app leeft nog na terugkomen", UIApplication.shared.applicationState != .background, "state=\(UIApplication.shared.applicationState.rawValue)")
+                if !AVPictureInPictureController.isPictureInPictureSupported() {
+                    check("na terugkomen: stoppen gemeld aan de app", exits.count == before + 1 && exits.last?.2 == true, "exits=\(exits.count - before)")
+                }
                 step("SHOT 11-terug")
                 log("KLAAR: \(fails) fout(en)")
                 step("DONE")
