@@ -1119,7 +1119,10 @@ function learnView() { return { levels: learned.levels, lessons: learned.lessons
 // verlopen adres, verkeerde inlog, geen antwoord). Daarom: weigert de aanbieder 3 keer binnen een minuut, dan gaat er
 // een paar minuten NIETS meer naar de aanbieder (geen lijsten, geen streams, geen controles). Wat al in de app staat
 // blijft gewoon werken. Gebeurt het binnen een half uur weer, dan duurt de pauze steeds langer (3, 6, 12, 24 min).
-const brake = { hits: [], until: 0, level: 0, lastTrip: 0, why: '' };
+// Onthouden over een herstart heen (2026-12-13): anders vroeg elke herstart van de app meteen weer van alles aan een
+// aanbieder die net blokkeerde, en dat verlengde de blokkade
+const BRAKE_FILE = path.join(DATA, 'noodrem.json');
+const brake = { hits: [], until: 0, level: 0, lastTrip: 0, why: '', ...(({ until, level, lastTrip, why }) => ({ until: Number(until) || 0, level: Number(level) || 0, lastTrip: Number(lastTrip) || 0, why: String(why || '') }))(readJSON(BRAKE_FILE, {}) || {}) };
 const BRAKE_WIN = 60000;
 function noteReject(why) {
   const now = Date.now();
@@ -1129,6 +1132,7 @@ function noteReject(why) {
   brake.level = now - brake.lastTrip < 30 * 60e3 ? Math.min(brake.level + 1, 3) : 0;
   brake.lastTrip = now; brake.hits = []; brake.why = String(why || '');
   brake.until = now + T.brakeMin * 60e3 * 2 ** brake.level;
+  try { writeJSON(BRAKE_FILE, { until: brake.until, level: brake.level, lastTrip: brake.lastTrip, why: brake.why }); } catch {}
   try { console.log('[noodrem] ' + brake.why + ' -> pauze tot ' + new Date(brake.until).toLocaleTimeString('nl-NL')); } catch {}
 }
 const braked = () => Date.now() < brake.until;
