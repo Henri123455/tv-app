@@ -368,11 +368,12 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private var casting = false
     private let airplay = AVRoutePickerView()
     private let airplayButton = UIButton(type: .system)
-    // Live zo live mogelijk zonder haperen (Henri, 2026-12-13): elke zender begint veilig met ~6 s voorraad.
-    // Loopt het stabiel, dan schuift hij ongemerkt dichter naar live (4% sneller afspelen, tot ~2 s); wordt het krap
-    // (beeld stond even stil), dan gaat de ondergrens omhoog en speelt hij ongemerkt iets langzamer tot er weer genoeg
-    // voorraad is. Die ondergrens geldt de rest van die zender: wat te kort bleek, probeert hij niet nog eens.
-    static let liveCaching = 6000
+    // Live zo live mogelijk zonder haperen (Henri, 2026-12-13). Telefoon: snel beeld (2 s voorraad, dus vlot zappen),
+    // dan ongemerkt 4% langzamer tot er 4 s voorraad is (veilig), daarna ongemerkt 4% sneller terug richting 2 s zolang
+    // het stabiel loopt. Stond het beeld even stil, dan gaat de ondergrens omhoog en bouwt hij ongemerkt weer bij; die
+    // ondergrens geldt de rest van die zender. Nooit opnieuw verbinden of springen; elke zender begint opnieuw.
+    static let liveCaching = 2000
+    static let liveSafe = 4.0
     private var stallTimer: Timer?
     private var stallLastT: Int32 = -1
     private var stallSecs = 0
@@ -380,9 +381,9 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     // Voorraad schatten: begonnen met liveCaching; elke seconde die sneller dan echt is afgespeeld gaat ervan af,
     // elke seconde stilstand komt erbij
     private var lcWall0 = Date(), lcMedia0: Int32 = 0, lcStarted = false
-    private var lcGoal = 6.0, lcFloor = 2.0, lcChanged = Date(), lcRate: Float = 1
+    private var lcGoal = 4.0, lcFloor = 2.0, lcChanged = Date(), lcRate: Float = 1
     private func resetLiveCtl() {
-        lcStarted = false; lcGoal = Double(Self.liveCaching) / 1000; lcFloor = 2; lcChanged = Date()
+        lcStarted = false; lcGoal = Self.liveSafe; lcFloor = 2; lcChanged = Date()
         if lcRate != 1 { lcRate = 1; player.rate = 1 }
     }
     private func watchStalls() {
@@ -410,7 +411,8 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
             if stallSecs == 1 { lcFloor = min(9, max(lcFloor, lcGoal - 1) + 1.5); lcGoal = max(lcGoal, lcFloor + 1); lcChanged = Date() }
             return
         }
-        if Date().timeIntervalSince(lcChanged) > 20, lcGoal > lcFloor { lcGoal = max(lcFloor, lcGoal - 0.5); lcChanged = Date() }
+        // Pas dichter naar live als de voorraad het doel echt gehaald heeft (eerst veilig, dan korter)
+        if abs(buf - lcGoal) <= 0.4, Date().timeIntervalSince(lcChanged) > 20, lcGoal > lcFloor { lcGoal = max(lcFloor, lcGoal - 0.5); lcChanged = Date() }
         let r: Float = buf > lcGoal + 0.4 ? 1.04 : buf < lcGoal - 0.4 ? 0.96 : 1
         if r != lcRate { lcRate = r; player.rate = r }
     }
