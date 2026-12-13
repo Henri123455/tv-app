@@ -1319,3 +1319,5 @@ input, textarea, [contenteditable], code { -webkit-user-select: text; user-selec
 .search-box input { font-size: 17px; }
 .browse-head { margin: 26px var(--gutter) 0; font-size: 22px; font-weight: 800; letter-spacing: -.02em; }
 .browse-rows > .browse-head:first-child { margin-top: 6px; }
+/* Verder kijken / Recent bekeken: hartje altijd zichtbaar (tik = opslaan), inhouden = weghalen */
+.card[data-rm] .fav-badge { opacity: 1; }

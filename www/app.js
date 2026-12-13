@@ -321,7 +321,7 @@ function cardHTML(type, x, opt = {}) {
   const prog = opt.progress ? `<div class="progress"><i style="width:${Math.min(100, opt.progress * 100).toFixed(1)}%"></i></div>` : '';
   return `<button class="card ${live ? 'live' : 'poster'}" data-k="${esc(k)}"${opt.rm ? ` data-rm="${esc(k)}"` : ''}>
     <div class="art">${img ? `<img decoding="async" referrerpolicy="no-referrer" alt="${esc(x.n)}" data-src="${esc(live ? img : sized(img))}">` : live ? `<span class="initials">${initials(x.n)}</span>` : placeholder(x.n)}
-      ${opt.rm ? `<span class="rm-badge" data-rmhist="${esc(k)}" title="Weghalen">${X_ICON}</span>` : `<span class="fav-badge ${isFav(k) ? 'on' : ''}" data-fav="${esc(k)}">${HEART}</span>`}${prog}</div>
+      <span class="fav-badge ${isFav(k) ? 'on' : ''}" data-fav="${esc(k)}">${HEART}</span>${prog}</div>
     <div class="name"${type === 'series' && !lastSeason[x.id] ? ` data-sy="${esc(x.id)}"` : ''}>${esc(type === 'series' ? seriesName(x) : tidyName(x.n))}</div>${opt.sub ?`<div class="sub">${esc(opt.sub)}</div>` : ''}${live && !opt.sub ? '<div class="now-t">&nbsp;</div>' : ''}
   </button>`;
 }
@@ -1298,20 +1298,23 @@ document.addEventListener('click', e => {
   const open = e.target.closest('[data-open]');
   if (open) { openItem(items.get(open.dataset.open)); return; }
   const card = e.target.closest('.card[data-k]');
-  if (card) {
+  if (card) openCard(card);
+});
+function openCard(card) {
+  {
     const it = items.get(card.dataset.k);
     const ctx = card.closest('[data-ctx]');
     if (it.type === 'live') openChannel(it, ctx?._list?.length ? ctx._list.map(x => ({ ...x, type: 'live' })) : [it]);
     else openItem(it);
   }
-});
+}
 let lpTimer;
 document.addEventListener('touchstart', e => {
   const card = e.target.closest('.card[data-k]'); if (!card) return;
-  lpTimer = setTimeout(() => { longPressFired = true; navigator.vibrate?.(15); toggleFav(card.dataset.k); }, 520);
+  lpTimer = setTimeout(() => { longPressFired = true; navigator.vibrate?.(15); card.dataset.rm ? removeHist(card.dataset.rm) : toggleFav(card.dataset.k); }, 520);
 }, { passive: true });
 ['touchend', 'touchmove', 'touchcancel'].forEach(t => document.addEventListener(t, () => clearTimeout(lpTimer), { passive: true }));
-document.addEventListener('contextmenu', e => { const card = e.target.closest('.card[data-k]'); if (card) { e.preventDefault(); toggleFav(card.dataset.k); } });
+document.addEventListener('contextmenu', e => { const card = e.target.closest('.card[data-k]'); if (card) { e.preventDefault(); card.dataset.rm ? removeHist(card.dataset.rm) : toggleFav(card.dataset.k); } });
 
 function openItem(it) {
   if (!it) return;
