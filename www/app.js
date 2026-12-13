@@ -1110,51 +1110,56 @@ const browseLand = code => BROWSE_EN.includes(code) ? 'EN' : code;
 const browseLandName = c => c === 'EN' ? 'Engels' : c === 'NL' ? 'Nederland' : countryName(c);
 const BROWSE_ORDER = ['NL', 'BE', 'EN', 'DE', 'FR', 'TR', 'ES'];
 async function renderBrowsePanel(box) {
-  // Geen keuze Films/Series: eerst zenders, dan series, dan films; een groep zonder resultaat komt er niet bij
+  // Land + soort, resultaten net als bij zoeken: per groep de beste paar, de rest achter "Alles laten zien".
+  // Eerst zenders, dan series, dan films; een groep zonder resultaat komt er niet bij.
   const st = { land: 'NL', genre: '', ...store.get('browse', {}) };
+  const GENRES = [['', 'Alles'], ['docu', 'Docu'], ['kids', 'Kids'], ['actie', 'Actie'], ['komedie', 'Komedie'], ['thriller', 'Thriller'], ['misdaad', 'Misdaad'],
+    ['horror', 'Horror'], ['romantiek', 'Romantiek'], ['oorlog', 'Oorlog'], ['anime', 'Anime'], ['sport', 'Sport'], ['muziek', 'Muziek'], ['kerst', 'Kerst']];
   box.innerHTML = `<div class="browse">
     <div class="browse-sect"><h4>Land</h4><div class="browse-chips" data-lands></div></div>
     <div class="browse-sect"><h4>Soort</h4><div class="browse-chips" data-genres></div></div></div><div class="browse-rows"></div>`;
   const rows = $('.browse-rows', box);
-  const TYPES = [['live', 'Zenders'], ['series', 'Series'], ['vod', 'Films']];
-  const draw = async () => {
-    store.set('browse', { land: st.land, genre: st.genre });
-    const all = await Promise.all(TYPES.map(([t]) => getCats(t).catch(() => [])));
-    if (!box.isConnected) return;
-    if (!all.some(l => l.length)) { rows.innerHTML = '<div class="empty"><p>Even geen verbinding.</p></div>'; return; }
-    const cats = all.flatMap((l, i) => l.map(c => ({ c, t: TYPES[i][0] })));
-    const lands = [...new Set(cats.map(x => browseLand(x.c.code)).filter(c => c && c !== 'OVERIG'))]
+  let seq = 0;
+  const chips = async () => {
+    const all = await Promise.all(['live', 'series', 'vod'].map(t => getCats(t).catch(() => [])));
+    const lands = [...new Set(all.flat().map(c => browseLand(c.code)).filter(c => c && c !== 'OVERIG'))]
       .sort((a, b) => ((BROWSE_ORDER.indexOf(a) + 1) || 99) - ((BROWSE_ORDER.indexOf(b) + 1) || 99) || browseLandName(a).localeCompare(browseLandName(b)));
-    if (!lands.includes(st.land)) st.land = lands[0];
-    const inLand = cats.filter(x => browseLand(x.c.code) === st.land);
-    const g = BROWSE_GENRES.find(x => x[0] === st.genre);
-    // Docu = documentaires (series/films), geen zenders
-    const fits = (x, gg) => !(gg[0] === 'docu' && x.t === 'live') && gg[2].test(x.c.name.toUpperCase());
+    if (lands.length && !lands.includes(st.land)) st.land = lands[0];
     $('[data-lands]', box).innerHTML = lands.map(l => `<button class="chip ${l === st.land ? 'active' : ''}" data-bl="${esc(l)}">${esc(browseLandName(l))}</button>`).join('');
-    $('[data-genres]', box).innerHTML = `<button class="chip ${!g ? 'active' : ''}" data-bg="">Alles</button>` +
-      BROWSE_GENRES.filter(x => x[0] === st.genre || inLand.some(c => fits(c, x))).map(x => `<button class="chip ${x[0] === st.genre ? 'active' : ''}" data-bg="${x[0]}">${x[1]}</button>`).join('');
+    $('[data-genres]', box).innerHTML = GENRES.map(([k, l]) => `<button class="chip ${k === st.genre ? 'active' : ''}" data-bg="${k}">${l}</button>`).join('');
     const act = $('[data-lands] .active', box);
     if (act) act.parentElement.scrollLeft = act.offsetLeft - 20;
-    const list = g ? inLand.filter(x => fits(x, g)) : inLand;
-    rows.textContent = '';
-    if (!list.length) {
-      const elders = lands.filter(l => cats.some(x => browseLand(x.c.code) === l && fits(x, g)));
-      rows.innerHTML = `<div class="browse-none"><p>Geen ${esc(g[1].toLowerCase())} uit ${esc(browseLandName(st.land))}.</p>${elders.length ? `<p class="muted">Wel uit:</p><div class="browse-chips wrap">${elders.map(l => `<button class="chip" data-bl="${esc(l)}">${esc(browseLandName(l))}</button>`).join('')}</div>` : ''}</div>`;
-      return;
-    }
-    for (const [t, label] of TYPES) {
-      const part = list.filter(x => x.t === t);
-      if (!part.length) continue;
-      rows.insertAdjacentHTML('beforeend', `<h3 class="browse-head">${label}</h3>`);
-      for (const x of part) rows.appendChild(lazyCategoryRow(t, x.c));
-    }
+  };
+  const draw = async () => {
+    store.set('browse', { land: st.land, genre: st.genre });
+    $$('[data-bl]', box).forEach(b => b.classList.toggle('active', b.dataset.bl === st.land));
+    $$('[data-bg]', box).forEach(b => b.classList.toggle('active', b.dataset.bg === st.genre));
+    const my = ++seq;
+    rows.innerHTML = '<div class="empty"><p>Laden…</p></div>';
+    let r;
+    try { r = await api(`/api/browse?land=${encodeURIComponent(st.land)}&genre=${encodeURIComponent(st.genre)}`); } catch { if (my === seq) rows.innerHTML = '<div class="empty"><p>Even geen verbinding.</p></div>'; return; }
+    if (my !== seq || !box.isConnected) return;
+    const label = browseLandName(st.land) + (st.genre ? ' · ' + GENRES.find(g => g[0] === st.genre)[1] : '');
+    if (!resultsInto(rows, r, label)) rows.innerHTML = `<div class="empty"><h3>Niets gevonden</h3><p>Probeer een ander land of een andere soort.</p></div>`;
   };
   box.onclick = e => {
     const l = e.target.closest('[data-bl]'), gg = e.target.closest('[data-bg]');
     if (l) st.land = l.dataset.bl; else if (gg) st.genre = gg.dataset.bg; else return;
     draw();
   };
+  await chips();
   draw();
+}
+// Resultaten (zoeken én bladeren): zenders, series, films; per soort de beste paar, de rest achter "Alles laten zien"
+function resultsInto(out, r, label) {
+  const parts = [['live', 'Zenders'], ['series', 'Series'], ['vod', 'Films']].filter(([t]) => r[t]?.length);
+  if (!parts.length) return false;
+  const max = t => TUNE.search[t === 'live' ? 0 : 1] * (TOUCH ? 1 : 2);
+  out.innerHTML = parts.map(([t, l]) => `<h3 class="section-sub">${l} <span class="count">${r[t].length}</span></h3><div class="grid ${t === 'live' ? 'live' : 'posters'}" data-ctx data-type="${t}">${r[t].slice(0, max(t)).map(x => cardHTML(t, x)).join('')}</div>` +
+    (r[t].length > max(t) ? `<button class="show-all" data-all="${t}"><span>Alles laten zien</span><small>${r[t].length} ${l.toLowerCase()}</small>${CHEVRON}</button>` : '')).join('');
+  $$('.grid[data-ctx]', out).forEach(g => { g._list = r[g.dataset.type]; g._type = g.dataset.type; });
+  $$('[data-all]', out).forEach(b => b.onclick = () => { const t = b.dataset.all; openGridItems(`${parts.find(p => p[0] === t)[1]} · ${label}`, t, r[t]); });
+  return true;
 }
 
 function renderSearch() {

@@ -1378,6 +1378,86 @@ function removeAccount(i) {
 
 loadLearned();
 
+// ---------- Bladeren op land en soort (Zoeken) ----------
+// Soort per titel via JustWatch (welke films/series in Nederland docu, actie, kids... zijn, bij álle aanbieders),
+// gekoppeld aan de eigen lijst op naam (+ jaartal). Aangevuld met categorieën waarvan de naam het al zegt.
+// Nederland zonder soort = Nederlandstalig: "NL gesproken", NPO/NLZIET/VTM, en Nederlandse/Belgische producties.
+const JW_GENRES = { docu: ['doc'], kids: ['ani', 'fml'], actie: ['act'], komedie: ['cmy'], horror: ['hrr'], thriller: ['trl'], romantiek: ['rma'], misdaad: ['crm'], oorlog: ['war'], anime: ['ani'], sport: ['spt'], muziek: ['msc'] };
+const CAT_GENRES = {
+  docu: /DOCU|DOKU|DOCUMENT|BELGESEL|BIOPIC|DISCOVERY|HISTORY/, kids: /KIDS|KINDER|COCUK|ÇOCUK|CARTOON|DECA|ANIMATION|FAMIL/,
+  actie: /ACTION|AKTION|ABENTEUER|ADVENTURE/, komedie: /COMED|KOMEDIE|HUMOUR/, horror: /HORR/, thriller: /THRILLER|KRIMI|CRIME|GANGSTER/,
+  romantiek: /ROMAN|ROMATIK|WITHLOVE|HALLMARK/, anime: /ANIME|MANGA|JAPANIME/, sport: /SPORT|UFC|FIGHT|\bF1\b|PPV|ESPN/,
+  muziek: /CONCERT|MUSIC|SPECTACLE/, kerst: /KERST|X ?MAS|NOËL|NOEL|SINTERKLAAS/, oorlog: /KRIEG|WAR\b|RATNI/,
+};
+const NL_SPOKEN = /NL GESPROKEN|\bNL DUB|VLAAMS|\bNL AUDIO/i, NL_SPOKEN_CAT = /GESPROKEN|NPO|VTM|STREAMZ|BELGIUM/i;
+const browseLandOf = code => ['ALL', 'US', 'UK', 'GB', 'EN'].includes(code) ? 'EN' : code;
+const JW_LIST = `query L($f: TitleFilter, $a: String) { popularTitles(country: NL, first: 100, after: $a, sortBy: POPULAR, filter: $f) {
+  pageInfo { endCursor hasNextPage } edges { node { objectType content(country: NL, language: "nl") { title originalTitle originalReleaseYear genres { shortName } } } } } }`;
+// Docu's staan vaak niet in de top: daar dieper zoeken (1 dag bewaard)
+function jwList(filter, pages = filter.genres?.includes('doc') ? 25 : 10) {
+  return cached('jw:' + JSON.stringify(filter), async () => {
+    const out = []; let a = null;
+    for (let i = 0; i < pages; i++) {
+      const r = await fetch('https://apis.justwatch.com/graphql', { method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(15000), body: JSON.stringify({ query: JW_LIST, variables: { f: filter, a } }) });
+      if (!r.ok) throw new Error('JustWatch ' + r.status);
+      const p = (await r.json()).data?.popularTitles; if (!p) break;
+      for (const e of p.edges || []) { const c = e.node?.content || {}; out.push({ t: e.node.objectType === 'SHOW' ? 'series' : 'vod', n: c.title || '', o: c.originalTitle || '', y: c.originalReleaseYear || 0, g: (c.genres || []).map(x => x.shortName) }); }
+      if (!p.pageInfo?.hasNextPage) break;
+      a = p.pageInfo.endCursor;
+    }
+    if (!out.length) throw new Error('JustWatch leeg');
+    return out;
+  }, true);
+}
+async function browse(land, genre) {
+  land = String(land || 'NL').toUpperCase(); genre = String(genre || '');
+  const out = { live: [], series: [], vod: [] };
+  const jwg = JW_GENRES[genre], catRe = CAT_GENRES[genre];
+  const both = f => Promise.all([jwList({ ...f, objectTypes: ['MOVIE'] }), jwList({ ...f, objectTypes: ['SHOW'] })]).then(a => a.flat()).catch(() => []);
+  // Nederland = Nederlandse en Vlaamse producties (met soort: alleen die soort). Ander land: wereldwijd populair van die soort.
+  const NL = land === 'NL', where = NL ? { productionCountries: ['NL', 'BE'] } : {};
+  let jw = jwg ? await both({ genres: jwg, ...where }) : NL ? await both(where) : null;
+  // Buitenland: kids = tekenfilm én familie (JustWatch zet ook sitcoms bij familie)
+  if (genre === 'kids' && jw) jw = jw.filter(x => (x.g.includes('fml') || (NL && x.g.includes('ani'))) && !x.g.some(g => ['cmy', 'rly', 'crm', 'hrr', 'trl'].includes(g)) || (x.g.includes('ani') && x.g.includes('fml')));
+  // Echte documentaires, geen speelfilm (JustWatch zet die soms ook bij docu). Buitenland strenger (daar veel reality)
+  const notDoc = NL ? ['drm', 'fnt', 'scf', 'act', 'hrr', 'cmy'] : ['rly', 'drm', 'cmy', 'rma', 'fnt', 'scf', 'act', 'hrr', 'trl'];
+  if (genre === 'docu' && jw) jw = jw.filter(x => !x.g.some(g => notDoc.includes(g)));
+  for (const t of ['live', 'series', 'vod']) {
+    const cats = (await categories(t).catch(() => [])).filter(c => browseLandOf(c.code) === land);
+    const catById = new Map(cats.map(c => [c.id, c]));
+    const catFits = x => !!catRe && catRe.test((catById.get(x.c)?.name || '').toUpperCase());
+    if (t === 'live') {
+      // Zenders alleen bij Alles of als de categorie het zegt (Kids, Sport...); docu = documentaires, geen zenders
+      if (genre && (!catRe || genre === 'docu')) continue;
+      const all = await list('live').catch(() => []);
+      const entries = all.filter(x => catById.has(x.c) && (!genre || catFits(x))).map(x => ({ x, cat: catById.get(x.c) }));
+      out.live = mergeChannels(entries).map(m => ({ ...m.item, v: viewTrend('live:' + m.item.id) })).sort((a, b) => b.v - a.v).slice(0, 300);
+      continue;
+    }
+    // Nederland: de Nederlandse lijst (die staat al klaar). Ander land: de categorieën van dat land (soort eerst, hooguit 5)
+    let pool;
+    if (land === 'NL') pool = (await list(t).catch(() => [])).filter(x => catById.has(x.c));
+    else {
+      const ids = cats.slice().sort((a, b) => (catRe && catRe.test(b.name.toUpperCase()) ? 1 : 0) - (catRe && catRe.test(a.name.toUpperCase()) ? 1 : 0)).slice(0, 5).map(c => c.id);
+      pool = (await Promise.all(ids.map(id => (typeof fetchList === 'function' ? fetchList(t, id) : list(t, id)).catch(() => [])))).flat();
+    }
+    let pick;
+    if (jw) {
+      const want = new Map();
+      for (const j of jw) if (j.t === t) for (const n of [j.n, j.o]) { const k = n && popKey(n); if (k && !want.has(k)) want.set(k, j); }
+      pick = pool.filter(x => { const j = want.get(popKey(x.n)); if (!j) return false; const y = nameYear(x.n); return !y || !j.y || Math.abs(y - j.y) <= 1; });
+      // Categorie die het al zegt (Kids, Docu...). Bij Nederland alleen wat Nederlands gesproken is
+      if (catRe) pick = pick.concat(pool.filter(x => catFits(x) && (!NL || NL_SPOKEN.test(x.n))));
+      if (!genre && land === 'NL') pick = pick.concat(pool.filter(x => NL_SPOKEN.test(x.n) || NL_SPOKEN_CAT.test(catById.get(x.c)?.name || '')));
+    } else pick = genre ? pool.filter(catFits) : pool;
+    // Zelfde titel in meerdere versies: één (de beste)
+    const nlSet = await nlCatSet(t), groups = new Map();
+    for (const x of pick) { const k = titleKey(x.n); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(x); }
+    out[t] = byPop(t, [...groups.values()].map(v => bestVersion(v, nlSet))).slice(0, 300);
+  }
+  return out;
+}
+
 
 // ===================== Alleen in de app =====================
 
@@ -1650,6 +1730,7 @@ async function route(url, init) {
     const pool = await nlPool('vod');
     return memo(pool, 'latest', () => pool.filter(x => x.i && !KIDS_ROW.test(x.n.toUpperCase()) && !isKid('vod', x)).sort((a, b) => b.a - a.a).slice(0, 40));
   }
+  if (p === '/api/browse') return browse(q.land, q.genre);
   if (p === '/api/search' || p === '/api/suggest') {
     // Zoeken in alle zenders en alle Nederlandse films/series (die staan al op de telefoon).
     // De complete buitenlandse lijst (129.000 films) halen we hier bewust níet op: te zwaar voor een telefoon.

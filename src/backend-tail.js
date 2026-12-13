@@ -270,6 +270,7 @@ async function route(url, init) {
     const pool = await nlPool('vod');
     return memo(pool, 'latest', () => pool.filter(x => x.i && !KIDS_ROW.test(x.n.toUpperCase()) && !isKid('vod', x)).sort((a, b) => b.a - a.a).slice(0, 40));
   }
+  if (p === '/api/browse') return browse(q.land, q.genre);
   if (p === '/api/search' || p === '/api/suggest') {
     // Zoeken in alle zenders en alle Nederlandse films/series (die staan al op de telefoon).
     // De complete buitenlandse lijst (129.000 films) halen we hier bewust níet op: te zwaar voor een telefoon.
