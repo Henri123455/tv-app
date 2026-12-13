@@ -1546,7 +1546,7 @@ function mediaURL(src) {
 async function attach(src, { forceNative = false } = {}) {
   if (playerEl.hidden) return; // speler al gesloten
   destroyEngines();
-  P.src = src;
+  P.src = src; P.holds = 0; P.bufPaused = false; if (bufHold) { clearInterval(bufHold); bufHold = null; }
   setLoading(true); hideMsg();
   const isHls = /\.m3u8(\?|$)/.test(src);
   if (isHls && !APPLE_NATIVE && !forceNative) {
@@ -1976,11 +1976,35 @@ function saveProgress() {
 }
 
 // Video-events
-video.addEventListener('waiting', () => setLoading(true));
-video.addEventListener('playing', () => { setLoading(false); playerEl.classList.remove('paused'); P.tries = 0; startStats(); });
+// Voorraad bij films en series (2026-12-12): de aanbieder levert vaak maar net zo snel als de film nodig heeft.
+// Dan haperde de speler om de paar seconden. Nu: raakt het op, dan even wachten tot er een flinke voorraad klaarstaat
+// (eerst 20 s, daarna 40 s) en pas dan verder. Liever één keer kort laden dan steeds opnieuw.
+const ahead = () => { const b = video.buffered, t = video.currentTime; for (let i = 0; i < b.length; i++) if (b.start(i) <= t + 0.5 && b.end(i) > t) return b.end(i) - t; return 0; };
+let bufHold = null;
+function holdForBuffer() {
+  // Net gestart of net doorgespoeld (nog niet gespeeld met dit adres)? Dan niet: dat laden is gewoon het begin
+  if (P.live || P.hls || IS_APP || bufHold || video.paused || playerEl.hidden || P.playedSrc !== P.src) return;
+  P.holds = (P.holds || 0) + 1;
+  const need = P.holds === 1 ? 20 : 40, src = P.src, t0 = Date.now();
+  let best = 0, grewAt = Date.now();
+  bufHold = setInterval(() => {
+    const left = (totalTime() || 0) - (P.offset + video.currentTime), a = ahead();
+    if (a > best + 0.2) { best = a; grewAt = Date.now(); }
+    // Klaar met wachten: genoeg voorraad, bijna het einde, de browser laadt niet verder tijdens pauze (dan gewoon
+    // spelen, anders bleef hij tot 90 s stilstaan), of na 90 s toch maar proberen
+    if (P.src !== src || playerEl.hidden || a >= Math.min(need, Math.max(1, left - 2)) || (a >= 2 && Date.now() - grewAt > 2500) || Date.now() - grewAt > 8000 || Date.now() - t0 > 90e3) {
+      clearInterval(bufHold); bufHold = null; P.bufPaused = false;
+      if (P.src === src && !playerEl.hidden && video.paused && !P.userPaused) video.play().catch(() => {});
+      if (P.src === src) setLoading(false);
+    }
+  }, 400);
+  P.bufPaused = true; P.userPaused = false; video.pause(); setLoading(true);
+}
+video.addEventListener('waiting', () => { setLoading(true); if (video.currentTime > 0.5 || P.offset) holdForBuffer(); });
+video.addEventListener('playing', () => { P.playedSrc = P.src; setLoading(false); playerEl.classList.remove('paused'); P.tries = 0; startStats(); });
 video.addEventListener('canplay', () => setLoading(false));
-video.addEventListener('pause', () => { playerEl.classList.add('paused'); poke(); });
-video.addEventListener('play', () => playerEl.classList.remove('paused'));
+video.addEventListener('pause', () => { if (P.bufPaused) return setLoading(true); P.userPaused = true; playerEl.classList.add('paused'); poke(); });
+video.addEventListener('play', () => { P.userPaused = false; playerEl.classList.remove('paused'); });
 video.addEventListener('error', () => {
   if (P.hls || P.ts || playerEl.hidden || !video.getAttribute('src')) return;
   if (P.live && P.tries++ < 1) { setTimeout(() => attach(P.src), 800); return; }
@@ -2089,7 +2113,8 @@ function startStats() {
   }, 2000);
   updateBadge();
 }
-function cancelStats() { clearInterval(statTimer); statTimer = null; fps = 0; }
+let speed = null;
+function cancelStats() { clearInterval(statTimer); statTimer = null; fps = 0; speed = null; }
 function updateBadge() {
   const h = video.videoHeight, w = video.videoWidth; if (!h) return;
   const label = w >= 3800 || h >= 2100 ? '4K' : w >= 2500 || h >= 1400 ? '1440p' : w >= 1900 || h >= 1000 ? '1080p' : w >= 1260 || h >= 700 ? '720p' : h + 'p';
@@ -2884,7 +2909,9 @@ function showConns(c) {
   pill.classList.toggle('full', free <= 0);
   pill.classList.toggle('free', others === 0 && free > 0);
   const who = others === 0 ? (mine ? 'Alleen jij kijkt' : 'Niemand kijkt') : `${others} ${others === 1 ? 'ander scherm kijkt' : 'andere schermen kijken'}`;
-  $('span', pill).textContent = `${who} · ${free > 0 ? free + ' vrij' : 'vol'}`;
+  // Snelheid waarmee een film/serie binnenkomt (telt de pc zelf, geen extra vragen aan de aanbieder)
+  const sp = c.speed && c.speed.mbit > 0 ? ` · ${String(c.speed.mbit).replace('.', ',')} Mbit/s` : '';
+  $('span', pill).textContent = `${who} · ${free > 0 ? free + ' vrij' : 'vol'}${sp}`;
   pill.title = 'Tik voor wie er op welk account kijkt';
   if ($('#connPop')) renderConnPop();
 }

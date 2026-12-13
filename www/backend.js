@@ -924,18 +924,44 @@ const accOpen = new Map(); // account → aantal eigen verbindingen (open, of ne
 // lingerMs = hoe lang de aanbieder dit soort verbinding na het stoppen nog meetelt (live ~3 s, film ~5 min)
 function holdConn(a, holdMs = 4000, lingerMs = 6 * 60e3) {
   if (!a) return () => {};
-  const k = accId(a); accOpen.set(k, (accOpen.get(k) || 0) + 1); connDirty();
+  const k = accId(a); accOpen.set(k, (accOpen.get(k) || 0) + 1); connDirty(); saveOwn();
   let done = false;
-  const free = () => { accOpen.set(k, Math.max(0, (accOpen.get(k) || 1) - 1)); recentOwn.set(k, [...(recentOwn.get(k) || []).filter(u => u > Date.now()), Date.now() + lingerMs]); fullUntil = 0; connDirty(); };
+  const free = () => { accOpen.set(k, Math.max(0, (accOpen.get(k) || 1) - 1)); addOwnLinger(k, lingerMs); fullUntil = 0; connDirty(); };
   // holdMs 0 = meteen vrij (zelfde apparaat start iets anders: dan direct hetzelfde account weer gebruiken)
   return () => { if (done) return; done = true; if (holdMs > 0) setTimeout(free, holdMs); else free(); };
 }
 const ownOpen = a => accOpen.get(accId(a)) || 0;
 // Net zelf gestopt? De aanbieder telt die verbinding soms nog minuten mee. Voor dit apparaat is dat scherm gewoon vrij:
 // een nieuwe stream op hetzelfde account vervangt de oude (de aanbieder gooit de oudste eruit). Dus nooit "vol" door jezelf.
-const recentOwn = new Map();
-const ownLinger = a => (recentOwn.get(accId(a)) || []).filter(u => u > Date.now()).length;
-const ownLingerUntil = a => Math.max(0, ...(recentOwn.get(accId(a)) || []).filter(u => u > Date.now() + 20000));
+// Per eigen (gestopte) sessie: u = tot wanneer hij voor het kiezen van een account meetelt, s = tot wanneer de
+// schermenteller hem als "van jezelf" ziet. De aanbieder houdt een film na veel doorspoelen soms ~15 min vast;
+// zonder die ruimere marge stond er "2 schermen in gebruik" terwijl alleen jij keek (Henri, 2026-12-13).
+// Ook na een herstart van de app onthouden (data/eigen.json): anders zag de nieuwe server jouw film van net als
+// 'iemand anders', zei 'vol' en pakte hij het tweede account erbij (= echt 2 schermen bij de aanbieder).
+const OWN_FILE = path.join(DATA, 'eigen.json');
+const recentOwn = new Map(Object.entries(readJSON(OWN_FILE, {})).map(([k, l]) => [k, (Array.isArray(l) ? l : []).filter(e => e && e.s > Date.now())]));
+let ownSaveT = null;
+function saveOwn() {
+  if (ownSaveT) return;
+  ownSaveT = setTimeout(() => {
+    ownSaveT = null;
+    const now = Date.now(), out = {};
+    for (const [k, l] of recentOwn) { const v = l.filter(e => e.s > now); if (v.length) out[k] = v; }
+    // Wat nu open staat telt na een herstart als 'net gestopt' (film-marge: we weten niet wat het was)
+    for (const [k, n] of accOpen) for (let i = 0; i < n; i++) (out[k] ||= []).push({ u: now + 6 * 60e3, s: now + 16 * 60e3 });
+    try { writeJSON(OWN_FILE, out); } catch {}
+  }, 1000);
+}
+setInterval(() => { for (const n of accOpen.values()) if (n > 0) return saveOwn(); }, 30000);
+const showFor = ms => ms >= 5 * 60e3 ? 16 * 60e3 : ms >= 60000 ? 3 * 60e3 : 30000;
+function addOwnLinger(k, ms) {
+  const now = Date.now();
+  recentOwn.set(k, [...(recentOwn.get(k) || []).filter(e => e.s > now), { u: now + ms, s: now + showFor(ms) }].slice(-8));
+  saveOwn();
+}
+const ownLinger = a => (recentOwn.get(accId(a)) || []).filter(e => e.u > Date.now()).length;
+const ownLingerShow = a => (recentOwn.get(accId(a)) || []).filter(e => e.s > Date.now()).length;
+const ownLingerUntil = a => Math.max(0, ...(recentOwn.get(accId(a)) || []).map(e => e.u).filter(u => u > Date.now() + 20000));
 // Hoe lang de aanbieder een gestopte verbinding nog meetelt (gemeten): live .ts ~3 s, afspeellijsten ~1 min, films ~5 min
 const lingerFor = p => /^live\/.*\.ts$/.test(p) ? 8000 : /^(movie|series)\//.test(p) ? 6 * 60e3 : 90000;
 // ---- Lijsten verversen op een rustig moment ----
@@ -1179,7 +1205,7 @@ async function connGate() {
   const wait = Math.max(0, gate.last + T.openGap - now);
   gate.last = now + wait; gate.times.push(now + wait);
   if (wait) await new Promise(r => setTimeout(r, wait));
-  await apiGate('now'); // telt mee in de algemene rem, maar gaat voor (jij wacht erop)
+  // (vroeger ook nog in de API-rij wachten: kostte ~1,5 s per start, terwijl een stream naar een andere server gaat)
 }
 // Welk account nu? Primair als daar niemand op kijkt; kijkt daar iemand, dan het account waar niemand op kijkt;
 // anders het account met de meeste plek. Verlopen accounts en accounts die net "vol" zeiden worden overgeslagen.
@@ -1199,7 +1225,10 @@ async function pickAccount(avoid) {
     if (accId(a) === accId(avoid) || (accBusy.get(accId(a)) || 0) > Date.now()) continue;
     first ||= a;
     if (ownOpen(a) >= knownMax(a)) continue; // zelf vol: niet vragen
-    const u = await accInfo(a);
+    const hit = accInfos.get(accId(a));
+    const quick = hit?.last && hit.done && Date.now() - hit.t < 180000 && accValid(hit.last);
+    const u = quick ? hit.last : await accInfo(a);
+    if (quick && Date.now() - hit.t > T.infoAge) accInfo(a).catch(() => {});
     if (order.length > 1 && !accValid(u)) continue;
     const max = Number(u?.max_connections) || 1, used = Math.max(Math.max(0, (Number(u?.active_cons) || 0) - ownLinger(a)), ownOpen(a));
     if (used < max) return { a, full: false };
@@ -1250,6 +1279,7 @@ async function accountsView() {
 //  - primair account: eens per minuut, en ~5 s na een eigen start/stop een keer extra (hooguit elke 15 s);
 //  - tweede account: elke 3 minuten, of elke 2 minuten als het primaire vol zit of er laatst iemand anders op keek.
 const connSeen = { dirty: 0 };
+const othersSeen = new Map(); // account → sinds welke meting de aanbieder er iemand anders op telt
 function connDirty() { connSeen.dirty = Date.now(); }
 async function connDetail() {
   const order = accOrder(); if (!order.length) return { active: -1, max: 0 };
@@ -1260,8 +1290,12 @@ async function connDetail() {
   if (!u0 || !accValid(u0)) return { active: -1, max: 0 };
   const view = (a, u) => {
     const prov = u ? Number(u.active_cons) || 0 : null, max = Number(u?.max_connections) || knownMax(a);
-    const own = ownOpen(a), lin = ownLinger(a), others = prov == null ? 0 : Math.max(0, prov - own - lin);
-    const t = info(a)?.t || 0;
+    const own = ownOpen(a), lin = ownLingerShow(a), t = info(a)?.t || 0;
+    // Iemand anders pas tonen als de aanbieder hem twee keer na elkaar telt (minstens 20 s ertussen): de aanbieder
+    // telt een eigen verbinding soms even dubbel (net gestart, doorgespoeld, nieuw film-adres)
+    const raw = prov == null ? 0 : Math.max(0, prov - own - lin), kk = accId(a), seen = othersSeen.get(kk);
+    if (!raw) othersSeen.delete(kk); else if (!seen) othersSeen.set(kk, { t0: t });
+    const others = raw && seen && t - seen.t0 >= 20000 ? raw : 0;
     return { k: order.indexOf(a), name: a.name || a.username, max, own, others, linger: ownLingerUntil(a), known: prov != null, age: t ? Math.round((now - t) / 1000) : null };
   };
   const list = [view(p0, u0)];
@@ -1269,7 +1303,7 @@ async function connDetail() {
   for (const a of order.slice(1)) {
     const last = info(a)?.last;
     if (last && !accValid(last)) continue;
-    const prev = last ? Math.max(0, (Number(last.active_cons) || 0) - ownOpen(a) - ownLinger(a)) : 0;
+    const prev = last ? Math.max(0, (Number(last.active_cons) || 0) - ownOpen(a) - ownLingerShow(a)) : 0;
     // Primair vol of laatst iemand anders op dit account: elke 2 min kijken; anders elke 3 min (zuinig, maar nooit blind)
     const u = await accInfo(a, primaryFull || prev > 0 ? 120000 : 180000);
     list.push(view(a, u));
