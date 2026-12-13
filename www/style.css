@@ -1085,7 +1085,7 @@ input, textarea, [contenteditable], code { -webkit-user-select: text; user-selec
 .see-all:hover { background: rgba(255,255,255,.16); color: var(--text); }
 [data-theme="light"] .see-all { background: rgba(0,0,0,.05); }
 [data-theme="light"] .see-all:hover { background: rgba(0,0,0,.09); }
-.mine-head { padding: 0; margin: 22px 0 10px; }
+.mine-head { padding: 0 var(--gutter); margin: 22px 0 10px; }
 .mine-head h3 { font-size: 20px; }
 
 /* "Bekijk meer" zoals bij Prime Video: rustige tekst rechts, geen knop, pijltje klein erachter */

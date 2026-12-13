@@ -297,7 +297,8 @@ const TMDB = /^https?:\/\/(?:www\.themoviedb\.org|image\.tmdb\.org)\/t\/p\/[^/]+
 const sized = (url, w = 'w342') => TMDB.test(url || '') ? url.replace(TMDB, `https://image.tmdb.org/t/p/${w}/`) : url;
 function cardHTML(type, x, opt = {}) {
   const k = favKey(type, x.id);
-  const img = x.i || artCache.get(k) || '';
+  // Lege plaatjes van de aanbieder (bijv. leeg.png) tellen niet als logo: dan de letters van de zender
+  const img = (x.i && !/\/(leeg|empty|blank|no[-_]?(logo|image))\.(png|jpe?g|gif|webp)$/i.test(x.i) ? x.i : '') || artCache.get(k) || '';
   items.set(k, { ...x, i: img, type });
   const live = type === 'live';
   if (!img && !live) needArt(type, x.id);
@@ -2003,8 +2004,16 @@ function holdForBuffer() {
 video.addEventListener('waiting', () => { setLoading(true); if (video.currentTime > 0.5 || P.offset) holdForBuffer(); });
 video.addEventListener('playing', () => { P.playedSrc = P.src; setLoading(false); playerEl.classList.remove('paused'); P.tries = 0; startStats(); });
 video.addEventListener('canplay', () => setLoading(false));
-video.addEventListener('pause', () => { if (P.bufPaused) return setLoading(true); P.userPaused = true; playerEl.classList.add('paused'); poke(); });
-video.addEventListener('play', () => { P.userPaused = false; playerEl.classList.remove('paused'); });
+video.addEventListener('pause', () => { if (P.bufPaused) return setLoading(true); P.userPaused = true; P.pausedAt = Date.now(); playerEl.classList.add('paused'); poke(); });
+video.addEventListener('play', () => {
+  P.userPaused = false; playerEl.classList.remove('paused');
+  // Live na een pauze: meteen weer zo live mogelijk (naar het nieuwste stuk dat al binnen is, geen nieuwe verbinding)
+  const was = P.pausedAt; P.pausedAt = 0;
+  if (!P.live || !was || Date.now() - was < 1500) return;
+  const sync = P.hls?.liveSyncPosition, b = video.buffered;
+  const edge = Number.isFinite(sync) && sync > 0 ? sync : b.length ? b.end(b.length - 1) - 1 : 0;
+  if (edge - video.currentTime > 1.5) video.currentTime = edge;
+});
 video.addEventListener('error', () => {
   if (P.hls || P.ts || playerEl.hidden || !video.getAttribute('src')) return;
   if (P.live && P.tries++ < 1) { setTimeout(() => attach(P.src), 800); return; }
