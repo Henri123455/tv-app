@@ -509,6 +509,10 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private var seeking = false
     private var finished = false
     var isFinished: Bool { finished } // voor de zelftest
+    var testMediaMs: Int32 { player.time.intValue }
+    var testRate: Float { lcRate }
+    var testPlaying: Bool { player.isPlaying }
+    func testForceGoal(_ g: Double) { lcFloor = min(lcFloor, g); lcGoal = g }
     private var everPlayed = false
 
     // Live tv: geen tijdbalk of tijden (die sloegen nergens op, bijv. "0:50 / 0:59"), maar gewoon "LIVE"
@@ -1633,7 +1637,20 @@ extension SelfTest {
             vc.modalPresentationStyle = .fullScreen
             host.present(vc, animated: true)
             let before = exits.count
-            DispatchQueue.main.asyncAfter(deadline: .now() + 7) { step("SHOT 10-live"); step("GO_HOME") }
+            // Live-regelaar: eerst ongemerkt langzamer (voorraad opbouwen), dan sneller (dichter naar live), zonder haperen
+            var m1: Int32 = 0, w1 = Date()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 12) { m1 = vc.testMediaMs; w1 = Date(); log("live: tempo \(vc.testRate)") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
+                let r = Double(vc.testMediaMs - m1) / 1000 / Date().timeIntervalSince(w1)
+                check("live: ongemerkt langzamer om voorraad op te bouwen", vc.testRate == 0.96 && r > 0.9 && r < 0.995 && vc.testPlaying, "tempo \(vc.testRate), gemeten \(String(format: "%.3f", r))")
+                vc.testForceGoal(0.5)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 22) { m1 = vc.testMediaMs; w1 = Date() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
+                let r = Double(vc.testMediaMs - m1) / 1000 / Date().timeIntervalSince(w1)
+                check("live: ongemerkt sneller richting live, zonder haperen", vc.testRate == 1.04 && r > 1.005 && r < 1.09 && vc.testPlaying, "tempo \(vc.testRate), gemeten \(String(format: "%.3f", r))")
+                step("SHOT 10-live"); step("GO_HOME")
+            }
             // Niet op vaste tijden: de testmachine reageert soms seconden later. Wachten tot de app echt op de
             // achtergrond staat, en daarna tot hij echt weer terug is.
             let pip = AVPictureInPictureController.isPictureInPictureSupported()
@@ -1668,7 +1685,7 @@ extension SelfTest {
                     end(nil)
                 }
             })
-            DispatchQueue.main.asyncAfter(deadline: .now() + 75) { end(wentBack ? "app kwam niet terug van het beginscherm" : "app ging niet naar het beginscherm") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 100) { end(wentBack ? "app kwam niet terug van het beginscherm" : "app ging niet naar het beginscherm") }
         }
     }
 }
