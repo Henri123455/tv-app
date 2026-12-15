@@ -798,8 +798,8 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
             }
             // Terugrekenen naar het hele bronbeeld. Een kant die door "vullen" verder is weggesneden dan de balk kunnen we
             // niet zien: die houdt zijn huidige waarde. Geen zwart randje meer = het beeld loopt daar weer door (0).
-            let v: CGFloat = abs(r.minY - self.crop.top) < 0.005 ? (raw[2] == 0 ? 0 : r.minY + raw[0] * r.height) : self.crop.top
-            let hz: CGFloat = abs(r.minX - self.crop.left) < 0.005 ? (raw[3] == 0 ? 0 : r.minX + raw[1] * r.width) : self.crop.left
+            let v: CGFloat = raw[2] > 0 ? r.minY + raw[0] * r.height : (abs(r.minY - self.crop.top) < 0.005 ? 0 : self.crop.top)
+            let hz: CGFloat = raw[3] > 0 ? r.minX + raw[1] * r.width : (abs(r.minX - self.crop.left) < 0.005 ? 0 : self.crop.left)
             let bars = [v, hz]
             if let prev = self.lastBars, zip(prev, bars).allSatisfy({ abs($0 - $1) < 0.015 }) { self.streak += 1 } else { self.streak = 0 }
             self.lastBars = bars
@@ -858,6 +858,10 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         var right = 0; while right < w / 3 && colBlack(w - 1 - right) { right += 1 }
         // Een balk heeft een duidelijke rand: direct daarna echt beeld. Anders twijfel: deze keer niet meten
         if top > 0 && top < h / 3 && rowMax(top) < 40 { return nil }
+        if top >= h / 3 { return nil }
+        // Echte balk: ook onderin zijn de hoeken zwart (buiten de ondertitels). Zwarte lucht bovenin is geen balk
+        let cb = w / 8
+        if top > 0, !(h - top..<h).allSatisfy({ y in (0..<cb).allSatisfy { luma($0, y) < 18 } && (w - cb..<w).allSatisfy { luma($0, y) < 18 } }) { return nil }
         if left > 0 && left < w / 3 && colMax(left) < 40 { return nil }
         if right > 0 && right < w / 3 && colMax(w - 1 - right) < 40 { return nil }
         let side = min(left, right)
