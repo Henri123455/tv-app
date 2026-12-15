@@ -168,8 +168,30 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private func subIndexes() -> [Int32] { ((player.videoSubTitlesIndexes as? [NSNumber]) ?? []).map { $0.int32Value } }
     // Toevoegen aan VLC; welk nummer de nieuwe ondertitel krijgt, zien we pas even later
     private func loadExternal(_ lang: String) {
-        guard let u = external[lang], externalIdx[lang] == nil, !externalLoading.contains(lang) else { return }
+        guard let src = external[lang], externalIdx[lang] == nil, !externalLoading.contains(lang) else { return }
         externalLoading.insert(lang)
+        URLSession.shared.dataTask(with: src) { [weak self] data, _, _ in
+            var u = src
+            if let d = data, let text = String(data: d, encoding: .utf8) ?? String(data: d, encoding: .isoLatin1), text.contains("-->") {
+                let f = URL(fileURLWithPath: NSTemporaryDirectory() + "tv-sub-\(lang)-\(UUID().uuidString).srt")
+                if (try? Self.cleanSubs(text).write(to: f, atomically: true, encoding: .utf8)) != nil { u = f }
+            }
+            let file = u
+            DispatchQueue.main.async {
+                guard let self = self, !self.finished else { return }
+                self.attachExternal(file, lang)
+            }
+        }.resume()
+    }
+    // Plaatsingscodes en lettertype-tags eruit, zodat elke regel gewoon midden onderin staat (cursief blijft)
+    static func cleanSubs(_ s: String) -> String {
+        var t = s.replacingOccurrences(of: "\r\n", with: "\n")
+        t = t.replacingOccurrences(of: "\\{[^}]*\\\\(an?\\d|pos|move|org)[^}]*\\}", with: "", options: .regularExpression)
+        t = t.replacingOccurrences(of: "</?font[^>]*>", with: "", options: [.regularExpression, .caseInsensitive])
+        t = t.replacingOccurrences(of: "(-->[ \\t]*[\\d:.,]+)[^\\n]*", with: "$1", options: .regularExpression)
+        return t
+    }
+    private func attachExternal(_ u: URL, _ lang: String) {
         let before = Set(subIndexes())
         _ = player.addPlaybackSlave(u, type: .subtitle, enforce: true)
         for t in [0.4, 1.0, 2.0, 3.5, 6.0, 10.0] {
@@ -248,7 +270,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         titleLabel.text = title
         showHint(title)
         everPlayed = false; startChecked = false; subsApplied = false; lastBars = nil; audioChecked = false
-        if cropped { player.videoCropGeometry = nil; cropped = false; crop = (0, 0, 0, 0) }
+        resetCrop()
         spinner.startAnimating()
         let media = VLCMedia(url: newURL)
         media.addOption(":network-caching=\(Self.liveCaching)")
@@ -309,7 +331,9 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         "--freetype-shadow-angle=-90",
         "--freetype-shadow-distance=0.05",
         "--freetype-background-opacity=0",
-        "--sub-margin=4",
+        "--sub-margin=12",
+        "--subsdec-align=0",
+        "--no-sub-autodetect-file",
         "--avcodec-hw=any",
         "--avcodec-skiploopfilter=0",
         "--avcodec-skip-frame=0",
@@ -603,24 +627,83 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         fitVideo()
     }
 
-    private func fitVideo() {
-        let b = view.bounds
+    // ---- Beeld passend maken / vullen ----
+    // De view is nooit groter dan het scherm: VLC zet de ondertitels onderaan het (bijgesneden) beeld, dus zo blijven ze
+    // altijd zichtbaar en in het midden. "Vullen" snijdt in VLC zelf bij tot de verhouding van het scherm.
+    private static let maxFillCut: CGFloat = 0.45
+    private static let unitRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    private var appliedGeometry: String?
+    private var cropRect = VLCPlayerViewController.unitRect   // fracties van de bron die nu getoond worden
+    private var lastSource = CGSize.zero
+
+    private func sourceInfo() -> (size: CGSize, sar: CGFloat)? {
         var size = player.videoSize
-        if let track = (player.media?.tracksInformation as? [[String: Any]])?.first(where: { ($0[VLCMediaTracksInformationType] as? String) == VLCMediaTracksInformationTypeVideo }),
-           let w = (track[VLCMediaTracksInformationVideoWidth] as? NSNumber)?.doubleValue,
-           let h = (track[VLCMediaTracksInformationVideoHeight] as? NSNumber)?.doubleValue, w > 0, h > 0 {
-            // Anamorfe films (bijv. DVD's): pixelverhouding meenemen
+        var sar: CGFloat = 1
+        let vids = (player.media?.tracksInformation as? [[String: Any]] ?? []).filter { ($0[VLCMediaTracksInformationType] as? String) == VLCMediaTracksInformationTypeVideo }
+        let dims = { (t: [String: Any]) -> CGSize in CGSize(width: (t[VLCMediaTracksInformationVideoWidth] as? NSNumber)?.doubleValue ?? 0, height: (t[VLCMediaTracksInformationVideoHeight] as? NSNumber)?.doubleValue ?? 0) }
+        // Het spoor dat nu speelt (bij wisselende kwaliteit kan dat een ander zijn dan het eerste)
+        if let track = vids.first(where: { size.width > 0 ? dims($0) == size : dims($0).width > 0 }) ?? vids.first {
             let num = (track[VLCMediaTracksInformationSourceAspectRatio] as? NSNumber)?.doubleValue ?? 0
             let den = (track[VLCMediaTracksInformationSourceAspectRatioDenominator] as? NSNumber)?.doubleValue ?? 0
-            size = CGSize(width: w * (num > 0 && den > 0 ? num / den : 1), height: h)
+            if num > 0, den > 0 { sar = CGFloat(num / den) }
+            if size.width <= 0 || size.height <= 0 { size = dims(track) }
         }
-        // Zwarte balken die in de film zelf zitten zijn weggeknipt: dan telt alleen het echte beeld
-        size = CGSize(width: size.width * (1 - crop.left - crop.right), height: size.height * (1 - crop.top - crop.bottom))
-        guard size.width > 0, size.height > 0, b.width > 0, b.height > 0 else { videoView.frame = b; return }
-        // "Vullen" (knijpen of dubbeltikken): het beeld vult het hele scherm, randjes vallen weg.
-        // Handig bij films met zwarte balken in het beeld zelf.
-        let scale = fill ? max(b.width / size.width, b.height / size.height) : min(b.width / size.width, b.height / size.height)
-        let w = (size.width * scale).rounded(), h = (size.height * scale).rounded()
+        guard size.width >= 16, size.height >= 16 else { return nil }
+        return (size, sar)
+    }
+
+    private func setCropGeometry(_ g: String?) {
+        guard g != appliedGeometry else { return }
+        appliedGeometry = g
+        guard let g = g, let p = strdup(g) else { player.videoCropGeometry = nil; return }
+        player.videoCropGeometry = p   // libvlc kopieert de tekst
+        free(p)
+    }
+
+    private func resetCrop() {
+        crop = (0, 0, 0, 0); cropped = false; lastBars = nil; lastSource = .zero
+        cropRect = Self.unitRect
+        appliedGeometry = ""           // forceer echt wissen in VLC
+        setCropGeometry(nil)
+    }
+
+    private func fitVideo() {
+        let b = view.bounds
+        guard b.width > 0, b.height > 0 else { return }
+        guard let src = sourceInfo() else {
+            setCropGeometry(nil); cropRect = Self.unitRect
+            if videoView.frame != b { videoView.frame = b }
+            return
+        }
+        lastSource = player.videoSize
+        let W = src.size.width, H = src.size.height
+        // 1. ingebakken zwarte balken eraf
+        var r = CGRect(x: crop.left, y: crop.top, width: 1 - crop.left - crop.right, height: 1 - crop.top - crop.bottom)
+        // 2. vullen: verder bijsnijden tot de verhouding van het scherm, in het midden
+        if fill {
+            let screenAR = b.width / b.height
+            let picAR = (r.width * W * src.sar) / (r.height * H)
+            if picAR > screenAR * 1.005 {
+                let keep = max(screenAR / picAR, 1 - Self.maxFillCut)
+                r = r.insetBy(dx: r.width * (1 - keep) / 2, dy: 0)
+            } else if picAR < screenAR / 1.005 {
+                let keep = max(picAR / screenAR, 1 - Self.maxFillCut)
+                r = r.insetBy(dx: 0, dy: r.height * (1 - keep) / 2)
+            }
+        }
+        // 3. naar even bronpixels
+        let iw = Int(W), ih = Int(H)
+        let cx = Int((r.minX * W).rounded()) & ~1, cy = Int((r.minY * H).rounded()) & ~1
+        let cw = min(Int(r.width * W), iw - cx) & ~1, ch = min(Int(r.height * H), ih - cy) & ~1
+        let whole = cw < 16 || ch < 16 || (cx == 0 && cy == 0 && cw >= iw - 1 && ch >= ih - 1)
+        setCropGeometry(whole ? nil : "\(cw)x\(ch)+\(cx)+\(cy)")
+        cropRect = whole ? Self.unitRect : CGRect(x: CGFloat(cx) / W, y: CGFloat(cy) / H, width: CGFloat(cw) / W, height: CGFloat(ch) / H)
+        // 4. view: passend binnen het scherm, nooit groter
+        let pw = CGFloat(whole ? iw : cw) * src.sar, ph = CGFloat(whole ? ih : ch)
+        let s = min(b.width / pw, b.height / ph)
+        var w = (pw * s).rounded(), h = (ph * s).rounded()
+        if b.width - w < 3 { w = b.width }
+        if b.height - h < 3 { h = b.height }
         let f = CGRect(x: ((b.width - w) / 2).rounded(), y: ((b.height - h) / 2).rounded(), width: w, height: h)
         guard videoView.frame != f else { return }
         videoView.frame = f
@@ -628,11 +711,19 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         player.scaleFactor = 0
     }
 
+    // Bijsnijden springt in VLC; kort uit- en infaden verbergt dat
+    private func refreshVideo(fade: Bool) {
+        guard fade, everPlayed, videoView.window != nil else { fitVideo(); return }
+        UIView.animate(withDuration: 0.12, animations: { self.videoView.alpha = 0 }) { _ in
+            self.fitVideo()
+            UIView.animate(withDuration: 0.2, delay: 0.08, options: []) { self.videoView.alpha = 1 }
+        }
+    }
+
     // ---- Zwarte balken in het beeld zelf automatisch wegknippen ----
-    // Sommige films hebben de zwarte balken "ingebakken" (bijv. een brede film in een 16:9-beeld). Op het bredere
-    // iPhone-scherm kwam er dan ook nog zwart links en rechts bij. De speler meet een paar keer (momentopnames)
-    // waar het beeld echt zwart is; alleen als twee metingen overeenkomen (een donkere scène telt niet) wordt
-    // het weggeknipt, in VLC zelf, zodat de ondertitels gewoon in beeld blijven.
+    // Sommige films hebben de zwarte balken "ingebakken" (bijv. een brede film in een 16:9-beeld). De speler meet een paar
+    // keer (momentopnames) waar het beeld echt zwart is; alleen als twee metingen overeenkomen (een donkere scène telt
+    // niet) wordt het weggeknipt, in VLC zelf, zodat de ondertitels gewoon in beeld blijven.
     private var crop: (top: CGFloat, bottom: CGFloat, left: CGFloat, right: CGFloat) = (0, 0, 0, 0)
     private var lastBars: [CGFloat]?
     private var cropped = false
@@ -646,28 +737,34 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private func detectBars() {
         guard !finished, player.isPlaying, !cropped else { return }
         let file = NSTemporaryDirectory() + "tv-snap-\(UUID().uuidString).png"
+        let shot = cropRect, src = sourceInfo()
         player.saveVideoSnapshot(at: file, withWidth: 0, andHeight: 0)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             defer { try? FileManager.default.removeItem(atPath: file) }
             guard let self = self, !self.finished, let img = UIImage(contentsOfFile: file)?.cgImage,
-                  let bars = Self.blackBars(in: img) else { return }
+                  let raw = Self.blackBars(in: img) else { return }
+            // Momentopname = huidig (bijgesneden) beeld? Dan terugrekenen naar de hele bron.
+            var r = shot
+            if let src = src, r != Self.unitRect {
+                let snapAR = CGFloat(img.width) / CGFloat(img.height)
+                let fullAR = src.size.width * src.sar / src.size.height
+                let cropAR = fullAR * r.width / r.height
+                if abs(snapAR - fullAR) < abs(snapAR - cropAR) { r = Self.unitRect }
+            }
+            let bars = [raw[0] > 0 ? r.minY + raw[0] * r.height : 0,
+                        raw[1] > 0 ? r.minX + raw[1] * r.width : 0]
             if let prev = self.lastBars, zip(prev, bars).allSatisfy({ abs($0 - $1) < 0.015 }), bars.contains(where: { $0 > 0.03 }) {
-                self.applyCrop(bars, width: img.width, height: img.height)
+                self.applyCrop(bars)
             }
             self.lastBars = bars
         }
     }
 
-    private func applyCrop(_ bars: [CGFloat], width: Int, height: Int) {
-        let t = bars[0], l = bars[1]
-        let cw = Int((CGFloat(width) * (1 - 2 * l)).rounded()) & ~1, ch = Int((CGFloat(height) * (1 - 2 * t)).rounded()) & ~1
-        let cx = Int((CGFloat(width) * l).rounded()), cy = Int((CGFloat(height) * t).rounded())
-        guard cw > width / 3, ch > height / 3 else { return }
-        player.videoCropGeometry = strdup("\(cw)x\(ch)+\(cx)+\(cy)")
+    private func applyCrop(_ bars: [CGFloat]) {
+        let t = min(bars[0], 0.33), l = min(bars[1], 0.33)
         crop = (t, t, l, l)
         cropped = true
-        videoView.frame = .zero // opnieuw passend maken
-        UIView.animate(withDuration: 0.3) { self.fitVideo() }
+        refreshVideo(fade: true)
     }
 
     // Aandeel zwart boven/onder en links/rechts (symmetrisch: de kleinste van de twee kanten, want ondertitels kunnen
@@ -703,13 +800,13 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         guard on != fill else { return }
         fill = on
         UserDefaults.standard.set(on, forKey: Self.fillKey)
-        UIView.animate(withDuration: 0.25) { self.fitVideo() }
+        refreshVideo(fade: true)
         hint.text = on ? "  Beeld vullen  " : "  Heel beeld  "
         hint.alpha = 1
         UIView.animate(withDuration: 0.4, delay: 1.0, options: []) { self.hint.alpha = 0 }
     }
     @objc private func pinched(_ g: UIPinchGestureRecognizer) {
-        if g.state == .ended { setFill(g.scale > 1) }
+        if g.state == .ended, abs(g.scale - 1) > 0.15 { setFill(g.scale > 1) }
     }
     @objc private func doubleTapped() { setFill(!fill) }
 
@@ -1148,7 +1245,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     }
 
     func mediaPlayerTimeChanged(_ aNotification: Notification) {
-        if !everPlayed || videoView.frame == view.bounds { fitVideo() }
+        if !everPlayed || player.videoSize != lastSource { fitVideo() }
         // Verder kijken: sommige streams negeren de starttijd, dan zelf naar die plek springen
         if let tgt = seekTarget {
             // Pas loslaten als VLC bij het doel is (of na 8 s, dan is er iets anders aan de hand)
