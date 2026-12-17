@@ -670,6 +670,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
 
     private func resetCrop() {
         crop = (0, 0, 0, 0); cropped = false; lastBars = nil; lastSource = .zero
+        barChecksStarted = false
         cropRect = Self.unitRect
         appliedGeometry = ""           // forceer echt wissen in VLC
         setCropGeometry(nil)
@@ -751,7 +752,8 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private var lastBars: [CGFloat]?
     private var cropped = false
 
-    // Meten: vlak na de start (na 5, 12, 25 s: de beslissing valt vóór de meeste ondertitels), daarna elke 30 s. Zo kan een
+    // Meten: vlak na het echte afspelen (na 1, 3, 5, 8, 12 s: de beslissing valt vóór de meeste ondertitels), daarna elke
+    // 30 s (15 s zolang er bijgesneden is). Zo kan een
     // balk die er eerst wel en later niet is (intro, reclame) óók weer weg, en een balk die later komt alsnog.
     // Boven/onder wordt alleen aan de bovenkant gemeten: onderin staan ondertitels, die mogen de meting niet beïnvloeden.
     // VLC maakt de momentopname van het al bijgesneden beeld; we laten bij het knippen een smal zwart randje staan,
@@ -759,36 +761,72 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private var barGen = 0
     private var streak = 0        // zoveel metingen op rij kwamen overeen
     private var cropChanges = 0   // na 6 wijzigingen stoppen (nooit eindeloos heen en weer)
+    private var barChecksStarted = false // metingen lopen pas vanaf het echte afspelen (niet vanaf het openen van het scherm)
+    private var snapBusy = false         // er wordt al een momentopname gemaakt
 
+    // Klaarzetten (openen / andere zender / ander beeldformaat). De metingen zelf starten pas zodra het beeld echt loopt
+    // (eerste tijd > 1 s in mediaPlayerTimeChanged); als vangnet na 20 s toch, voor streams zonder bruikbare tijd.
     private func scheduleBarChecks() {
         barGen += 1
         let gen = barGen
         streak = 0; cropChanges = 0; lastBars = nil
-        for t in [5.0, 12.0, 25.0] {
+        barChecksStarted = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+            guard let self = self, self.barGen == gen, !self.barChecksStarted, !self.finished else { return }
+            self.startBarChecks()
+        }
+    }
+    // Vanaf het echte afspelen: dicht op elkaar meten (1, 3, 5, 8, 12 s), daarna herhalen
+    private func startBarChecks() {
+        guard !barChecksStarted, !finished else { return }
+        barChecksStarted = true
+        barGen += 1                   // oude planning (en vangnet) vervalt
+        let gen = barGen
+        streak = 0; lastBars = nil
+        for t in [1.0, 3.0, 5.0, 8.0, 12.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak self] in
-                guard let self = self, self.barGen == gen else { return }
+                guard let self = self, self.barGen == gen, !self.finished else { return }
                 self.detectBars()
-                if t == 25 { self.repeatBarChecks(gen) }
+                if t == 12 { self.repeatBarChecks(gen) }
             }
         }
     }
+    // Daarna elke 30 s; terwijl er bijgesneden is elke 15 s (een balk die verdwijnt, bijv. na een intro, gaat zo snel weg)
     private func repeatBarChecks(_ gen: Int) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + (cropped ? 15 : 30)) { [weak self] in
             guard let self = self, self.barGen == gen, !self.finished, self.cropChanges < 6 else { return }
             self.detectBars()
             self.repeatBarChecks(gen)
         }
     }
+    // Meting overgeslagen (nog geen beeld, geen momentopname, te donker): na 2 s opnieuw, hooguit `retry` keer
+    private func retryBars(_ gen: Int, _ retry: Int) {
+        guard retry > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self = self, self.barGen == gen, !self.finished else { return }
+            self.detectBars(retry: retry - 1)
+        }
+    }
 
-    private func detectBars() {
-        guard !finished, !casting, player.isPlaying else { return }
+    private func detectBars(retry: Int = 2, confirm: Bool = false) {
+        guard !finished, !casting, !snapBusy else { return }
+        let gen = barGen
+        // Zonder videobeeld (alleen geluid, of midden in een kwaliteitswissel) gooit VLCKit bij saveVideoSnapshot een
+        // ObjC-uitzondering die Swift niet kan opvangen: dan niet fotograferen
+        guard player.isPlaying, player.hasVideoOut, player.videoSize != .zero else { retryBars(gen, retry); return }
         let file = NSTemporaryDirectory() + "tv-snap-\(UUID().uuidString).png"
-        let shot = cropRect, src = sourceInfo(), gen = barGen
+        let shot = cropRect, src = sourceInfo()
+        snapBusy = true
         player.saveVideoSnapshot(at: file, withWidth: 320, andHeight: 0)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             defer { try? FileManager.default.removeItem(atPath: file) }
+            self?.snapBusy = false
             guard let self = self, !self.finished, self.barGen == gen else { return }
-            guard let img = UIImage(contentsOfFile: file)?.cgImage, let raw = Self.blackBars(in: img) else { self.streak = 0; return }
+            guard let img = UIImage(contentsOfFile: file)?.cgImage, let raw = Self.blackBars(in: img) else {
+                self.streak = 0
+                self.retryBars(gen, retry)
+                return
+            }
             // Momentopname = heel bronbeeld, of het bijgesneden stuk (shot)?
             var r = shot
             if let src = src, r != Self.unitRect {
@@ -803,10 +841,19 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
             let bars = [v, hz]
             if let prev = self.lastBars, zip(prev, bars).allSatisfy({ abs($0 - $1) < 0.015 }) { self.streak += 1 } else { self.streak = 0 }
             self.lastBars = bars
-            guard self.streak >= 1 else { return }
             let want = bars.map { $0 > 0.03 ? min($0, 0.33) : 0 }
             let grow = want[0] > self.crop.top + 0.01 || want[1] > self.crop.left + 0.01
             let shrink = want[0] < self.crop.top - 0.01 || want[1] < self.crop.left - 0.01
+            guard self.streak >= 1 else {
+                // Balk lijkt weg (beeld loopt weer door): niet 15-30 s wachten maar over 2 s even nameten ter bevestiging
+                if shrink && !confirm && self.cropChanges < 6 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                        guard let self = self, self.barGen == gen, !self.finished else { return }
+                        self.detectBars(retry: 1, confirm: true)
+                    }
+                }
+                return
+            }
             guard grow || shrink else { return }
             // Kleiner maken (beeld loopt weer door): na 2 gelijke metingen. Groter maken: de eerste keer ook na 2 (snel, vóór
             // de ondertitels), daarna pas na 3 (een lange donkere scène is geen balk).
@@ -1344,6 +1391,8 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
             startChecked = true
             if start > 30 && rawSeconds < start - 10 { seek(to: start); return }
         }
+        // Zwarte-balkenmetingen tellen vanaf het echte afspelen
+        if !barChecksStarted && rawSeconds > 1 { startBarChecks() }
         everPlayed = true
         spinner.stopAnimating()
         enforceSubtitles()

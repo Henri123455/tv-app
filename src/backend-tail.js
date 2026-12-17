@@ -35,9 +35,28 @@ function concatStable(key, parts) {
   stable.set(key, { parts, arr });
   return arr;
 }
-const fullReady = {}, fullLoading = {};
+const fullReady = {}, fullLoading = {}, fullIndexed = {};
+// De complete lijst (~130.000 films) in stukjes omzetten (zelfde sleutel als fetchList(type)), zodat het scherm
+// tussendoor blijft bewegen. Daarna de zoekindex op de achtergrond; pas als die klaar is zoekt Zoeken in de hele lijst.
 function loadFull(type) {
-  return fullLoading[type] ||= fetchList(type).then(l => (fullReady[type] = l)).catch(e => { delete fullLoading[type]; throw e; });
+  return fullLoading[type] ||= cached(`l6:${type}:all`, async () => {
+    const raw = await api({ action: ACTION[type], category_id: '' });
+    const src = Array.isArray(raw) ? raw : [], out = [];
+    for (let i = 0; i < src.length; i++) {
+      if (i % 4000 === 3999) await pause();
+      if (!Number(src[i].is_adult)) out.push(slim(type, src[i]));
+    }
+    return out;
+  }, true, LIST_TTL).then(l => {
+    fullReady[type] = l;
+    searchIndex(type, l).then(() => { fullIndexed[type] = l; searchCache.clear(); }, () => {});
+    return l;
+  }).catch(e => { delete fullLoading[type]; throw e; });
+}
+// Zoeken: de complete lijst zodra de index daarvan klaar is, tot dan de Nederlandse (die is er al: geen wachten)
+async function searchList(type) {
+  if (type === 'live') return list('live');
+  return fullIndexed[type] || nlItems(type);
 }
 // Niet wachten tot alle ~40 categorieën binnen zijn (bij de eerste start duurde dat minuten, want de aanbieder mag
 // maar rustig gevraagd worden): wat er al is meteen tonen, de rest komt op de achtergrond binnen.
@@ -150,7 +169,7 @@ function warmUp() {
   categories('live').then(() => list('live')).then(() => liveHome())
     .then(quiet).then(() => route('/api/rows?type=vod', {}))
     .then(quiet).then(() => route('/api/rows?type=series', {}))
-    .then(async () => { for (const t of ['live', 'vod', 'series']) { await quiet(); searchIndex(t, await list(t)); } })
+    .then(async () => { for (const t of ['live', 'vod', 'series']) { await quiet(); await searchIndex(t, await searchList(t)); } })
     .catch(() => {});
 }
 
@@ -172,10 +191,11 @@ async function route(url, init) {
   }
   // Meter in Instellingen: kan de app bij de aanbieder? Bij twijfel hooguit eens per minuut kort kloppen (zonder inlog)
   if (p === '/api/health') {
-    if (cfg && healthView().state !== 'ok' && Date.now() - (route.probeAt || 0) > 60000) {
+    if (cfg && !braked() && healthView().state !== 'ok' && Date.now() - (route.probeAt || 0) > 60000) {
       route.probeAt = Date.now();
       let ok = false;
-      try { await realFetch(accBase(catalogAcc()) + '/', { method: 'HEAD', signal: AbortSignal.timeout(5000) }); ok = true; } catch {}
+      // Een weigering (403/429/5xx) is geen "verbonden"
+      try { const r = await realFetch(accBase(catalogAcc()) + '/', { method: 'HEAD', signal: AbortSignal.timeout(5000) }); ok = r.status === 401 || !isReject(r.status); } catch {}
       noteHealth(ok);
     }
     return healthView();
@@ -276,7 +296,7 @@ async function route(url, init) {
     // de eerste zoekopdracht op de achtergrond binnen; tot die er is zoeken we in de Nederlandse lijst.
     for (const t of ['vod', 'series']) if (!fullReady[t] && !fullLoading[t] && !braked()) loadFull(t).then(() => searchCache.clear(), () => {});
     const sort = p === '/api/search' ? (q.sort || 'match') : 'match';
-    const key = sort + '|' + fold(q.q || '').trim();
+    const key = sort + '|' + snorm(q.q || ''); // zelfde zoekvorm = zelfde antwoord ('spider-man' = 'spider man')
     if (!searchCache.has(key)) { searchCache.set(key, search(q.q, sort)); if (searchCache.size > 40) searchCache.delete(searchCache.keys().next().value); }
     const r = await searchCache.get(key);
     if (p === '/api/search') return r;
@@ -314,7 +334,7 @@ async function route(url, init) {
   if (p === '/api/vodinfo' || p === '/api/seriesinfo') {
     const vod = p === '/api/vodinfo', k = (vod ? 'vi:' : 'si:') + q.id;
     const pr = cached(k, () => api({ action: vod ? 'get_vod_info' : 'get_series_info', [vod ? 'vod_id' : 'series_id']: q.id, _bg: q.pre ? true : q.soft ? false : 'now', _tag: k }), true, vod ? 7 * 864e5 : 864e5);
-    if (!q.pre && !q.soft) { promoteApi(k); return pr; }
+    if (!q.pre && !q.soft) { promoteApi(k); return vod ? pr : freshSeries(k, q.id, pr); }
     if (q.soft) { pr.catch(() => {}); return (await Promise.race([pr.catch(() => null), new Promise(r => setTimeout(() => r(null), 4000))])) || { pending: 1 }; }
     pr.catch(() => {});
     return (await Promise.race([pr.catch(() => null), new Promise(r => setTimeout(() => r(null), 30))])) || { pending: 1 };
@@ -351,6 +371,7 @@ window.fetch = async (input, init = {}) => {
 // pick("live/123.ts") kiest het account (primair, of het andere als daar al iemand kijkt); failed(url) = dit account
 // gaf geen beeld (vol): de volgende keer meteen het andere.
 const urlAcc = new Map();
+const urlAt = new Map(); // wanneer dit adres gekozen werd
 // Elke verbinding van de speler wordt bijgehouden (zoals op de pc): nooit meer schermen per account openen dan mag.
 // Deze aanbieder blokkeert je internetadres als er veel "vol"-weigeringen binnenkomen.
 const urlHold = new Map();
@@ -363,7 +384,7 @@ async function pickURL(p, vod, avoid) {
   const r = await streamURL(p, { sticky: vod ? STICKY_VOD : STICKY_LIVE, avoid });
   if (r.full) return null; // alles bezet: niet proberen
   if (r.fresh) try { await connGate(); } catch { return null; }
-  urlAcc.set(r.url, r.acc);
+  urlAcc.set(r.url, r.acc); urlAt.set(r.url, Date.now());
   if (!urlHold.has(r.url)) urlHold.set(r.url, holdConn(r.acc, 0, lingerFor(p)));
   return r.url;
 }
@@ -386,27 +407,34 @@ window.TVBackend = {
   // now = meteen vrij (zappen: de nieuwe zender mag direct op hetzelfde account)
   release: (url, vod) => releaseURL(url, vod === 'now' ? 0 : vod ? T.holdFilm : T.holdLive),
   // Kreeg dit adres geen beeld? Als het account vol zat: één keer het andere account, alleen als dat vrij is
+  // Alleen een echt vol/weigerend account telt voor de noodrem: een versie die niet bestaat (404/time-out) niet,
+  // anders zetten 3 dode filmversies de rem er minutenlang op. (Geen antwoord/weigering telt accInfo zelf al.)
   failed: async (url, p, vod) => {
-    noteReject('telefoon: geen beeld');
-    const a = urlAcc.get(url); releaseURL(url, vod ? T.holdFilm : T.holdLive);
-    if (braked()) return null;
-    if (!a || accList().length < 2) return null;
-    const u = await accInfo(a, 0);
-    if (u && accValid(u) && (Number(u.active_cons) || 0) < (Number(u.max_connections) || 1)) return null;
+    const a = urlAcc.get(url), at = urlAt.get(url) || 0; releaseURL(url, vod ? T.holdFilm : T.holdLive);
+    if (braked() || !a) return null;
+    // Al recent (na het kiezen van dit adres) gevraagd? Dan dat antwoord gebruiken, geen extra vraag aan de aanbieder
+    const two = accList().length >= 2;
+    const u = await accInfo(a, Math.max(Date.now() - at, two ? 0 : 30000));
+    const full = !!u && (Number(u.active_cons) || 0) >= (Number(u.max_connections) || 1);
+    if (full) noteReject('telefoon: account vol');
+    if (braked() || !two) return null;
+    if (u && accValid(u) && !full) return null;
     markBusy(a);
     const next = await pickURL(p, vod, a);
     return next && next !== url ? next : null;
   },
   // Viel een lopende stream weg? Deze aanbieder gooit de oudste kijker eruit als iemand anders (bijv. UHF) op
   // hetzelfde account gaat kijken. Dan niet terugpakken (dan gooien jullie elkaar om de beurt eruit = blokkade),
-  // maar verder op het andere account. Geeft: nieuw adres, 'full' (alles bezet) of null (niet weggegooid).
+  // maar verder op het andere account. Geeft: nieuw adres, 'full' (alles bezet), 'brake' (noodrem: even pauze)
+  // of null (niet weggegooid).
   moved: async (url, p, vod) => {
     const a = urlAcc.get(url); releaseURL(url, 0);
     if (!a) return null;
+    if (braked()) return 'brake';
     const u = await accInfo(a, 0);
     if (!(u && (Number(u.active_cons) || 0) >= (Number(u.max_connections) || 1))) return null;
     plog('kick'); markBusy(a);
-    return (await pickURL(p, vod, a)) || 'full';
+    return (await pickURL(p, vod, a)) || (braked() ? 'brake' : 'full');
   },
   accounts: () => accList().length,
   paused: () => braked() ? brake.until : 0, // noodrem actief: tot wanneer (ms)

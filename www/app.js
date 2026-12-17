@@ -226,8 +226,8 @@ function removeHist(k) {
   S.hist = capHist([{ k, type: x.type, id: x.id, gone: 1, t: Date.now() }, ...S.hist.filter(h => h.k !== k)]);
   store.set(profileKey('history'), S.hist);
   flushHist();
-  $(`.card[data-rm="${CSS.escape(k)}"]`).forEach(c => c.remove());
-  $('.shelf').forEach(s => { if (s._list) s._list = s._list.filter(x => favKey(s._type, x.id) !== k); if (s._list && !s._list.length && !s.querySelector('.card')) s.closest('.row')?.remove(); });
+  $$(`.card[data-rm="${CSS.escape(k)}"]`).forEach(c => c.remove());
+  $$('.shelf').forEach(s => { if (s._list) s._list = s._list.filter(x => favKey(s._type, x.id) !== k); if (s._list && !s._list.length && !s.querySelector('.card')) s.closest('.row')?.remove(); });
   if (S.tab === 'mine') renderMine();
   toast('Verwijderd uit Verder kijken');
 }
@@ -439,13 +439,15 @@ function applyArt(type, id, url) {
 const infoCache = new Map();
 // pre = alvast (muis erover, banner): telt bij de aanbieder als achtergrondwerk. Echt openen terwijl "alvast" nog
 // wacht: nog een keer vragen zonder pre, dan zet de server hem vooraan.
+// Hooguit zo lang wachten op info (anders blijft een detailscherm eindeloos laden); daarna tonen wat er is
+const timed = (p, ms) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error('traag')), ms))]);
 function getInfo(type, id, pre = false) {
   const k = type + ':' + id, url = `/api/${type === 'vod' ? 'vodinfo' : 'seriesinfo'}?id=${id}`;
   const e = infoCache.get(k);
-  if (e && !(e.pre && !e.done && !pre)) return e.p;
+  if (e && !(e.pre && !e.done && !pre) && !(type === 'series' && !pre && e.done && Date.now() - e.t > 30 * 60e3)) return e.p;
   const p = api(url + (pre === 'soft' ? '&soft=1' : pre ? '&pre=1' : '')).then(v => { if (v && v.pending) { if (infoCache.get(k)?.p === p) infoCache.delete(k); } return v; })
     .catch(err => { if (infoCache.get(k)?.p === p) infoCache.delete(k); throw err; });
-  const n = { p, pre, done: false };
+  const n = { p, pre, done: false, t: Date.now() };
   p.then(() => { n.done = true; }, () => {});
   infoCache.set(k, n);
   return p;
@@ -564,7 +566,15 @@ function lazyCategoryRow(type, cat) {
       const list = await getList(type, cat.id);
       if (!list.length) { el.remove(); return; }
       fillShelf(shelf, type, list);
-    } catch { setTimeout(() => el._load(), Math.min(15000, 1000 * 2 ** tries++)); }
+    } catch {
+      // Niet eindeloos blijven vragen (dat kan een blokkade bij de aanbieder veroorzaken): na 5 pogingen stoppen, tik = opnieuw
+      if (tries >= 5) {
+        shelf.innerHTML = '<div class="empty row-retry"><p>Laden lukt nu niet. Tik om opnieuw te proberen.</p></div>';
+        shelf.firstChild.onclick = () => { tries = 0; shelf.innerHTML = skeletons(type); el._load(); };
+        return;
+      }
+      setTimeout(() => { if (el.isConnected) el._load(); }, Math.min(15000, 2000 * 2 ** tries++));
+    }
   };
   rowIO.observe(el);
   return el;
@@ -895,7 +905,8 @@ async function renderBrowseHero(type, hero, nl) {
     let picks = saved?.picks;
     const stale = !saved || Date.now() - saved.t > 6 * 3600e3;
     if (!picks?.length) picks = await heroPicks(type, nl);
-    if (stale) (picks === saved?.picks ? heroPicks(type, nl) : Promise.resolve(picks)).then(p => { if (p.length && !heroPicks.partial) store.set(key, { t: Date.now(), picks: p }); heroPicks.partial = false; }).catch(() => {});
+    // Nog niet alle info binnen? Toch bewaren (anders is de banner bij elke start leeg), maar na 10 minuten opnieuw kiezen
+    if (stale) (picks === saved?.picks ? heroPicks(type, nl) : Promise.resolve(picks)).then(p => { if (p.length) store.set(key, { t: heroPicks.partial ? Date.now() - 6 * 3600e3 + 10 * 60e3 : Date.now(), picks: p }); heroPicks.partial = false; }).catch(() => {});
     const slides = picks.map(({ it, text, bg }) => {
       const k = favKey(type, it.id); items.set(k, { ...it, type });
       return {
@@ -1204,7 +1215,6 @@ function renderSearch() {
     $('.search-sort', page).hidden = false;
     timer = setTimeout(async () => {
       const my = ++seq;
-      if (q.length < 2) { out.innerHTML = ''; return; }
       if (!out.children.length) out.innerHTML = '<div class="empty"><p>Zoeken…</p></div>';
       try {
         const r = await api(`/api/search?q=${encodeURIComponent(q)}&sort=${sort}`);
@@ -1433,14 +1443,14 @@ async function openMovie(it) {
   const hk = findHist('vod', it)?.k || k;
   loadingSheet(it);
   let info = {};
-  try { info = await getInfo('vod', it.id); } catch {}
+  try { info = await timed(getInfo('vod', it.id), 15000); } catch {}
   // Geen info (bijv. een oude CAM-versie die de aanbieder heeft weggehaald, of even druk): die van een andere versie
   // van dezelfde film gebruiken, zodat je toch beschrijving, lengte, acteurs en trailer ziet
   if (!info.info || Array.isArray(info.info)) {
     try {
       const vs = await api(`/api/versions?type=vod&id=${encodeURIComponent(it.id)}&name=${encodeURIComponent(it.n)}`);
       for (const v of vs.filter(v => String(v.id) !== String(it.id)).slice(0, 2)) {
-        const ai = await getInfo('vod', v.id).catch(() => null);
+        const ai = await timed(getInfo('vod', v.id), 8000).catch(() => null);
         if (ai && ai.info && !Array.isArray(ai.info)) { info = { ...ai, movie_data: info.movie_data || ai.movie_data, _from: v, _gone: !info.movie_data }; break; }
       }
     } catch {}
@@ -1484,7 +1494,7 @@ async function openSeries(it, src) { // src: een andere versie van de serie (via
   const k = favKey('series', it.id);
   loadingSheet(it);
   let info = {};
-  try { info = await getInfo('series', src ? src.id : it.id); } catch {}
+  try { info = await timed(getInfo('series', src ? src.id : it.id), 15000); } catch {}
   const raw = Array.isArray(info.info) ? {} : info.info || {};
   const i = metaMatches(it.n, raw) ? raw : {};
   const eps = info.episodes || {};

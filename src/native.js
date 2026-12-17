@@ -16,6 +16,10 @@ function busyMsg() {
   const u = window.TVBackend.paused?.();
   return u ? `Even pauze tot ${new Date(u).toLocaleTimeString('nl-NL', { hour: '2-digit', minute: '2-digit' })}, zodat de aanbieder je niet blokkeert.` : 'Alle schermen zijn bezet. Stop eerst op een ander apparaat.';
 }
+// Antwoord van moved(): 'full' = beide accounts bezet, 'brake' = noodrem staat aan
+const movedMsg = r => r === 'brake'
+  ? (window.TVBackend.paused?.() ? busyMsg() : 'Even pauze, de aanbieder remt. Probeer het zo opnieuw.')
+  : 'Iemand anders kijkt nu op dit account, en het andere account is ook bezet';
 const src = (kind, id, ext) => window.TVBackend.pick(`${kind}/${id}.${ext}`, kind !== 'live');
 const APPLE_EXT = /^(mp4|m4v|mov|m3u8)$/i;
 
@@ -40,15 +44,16 @@ const fail = msg => { hideCover(); toast(msg); };
 // user = je hebt zelf gesloten (kruisje/Gereed): dan stoppen, nooit "kapot" denken en een andere bron starten
 const done = (pos, ended, dur, user) => {
   const c = cur; cur = null; if (!c) return;
-  if (ended) c.ended?.(); else c.exit?.(pos, dur, user);
+  if (ended) c.ended?.(pos, dur); else c.exit?.(pos, dur, user);
   connMark(false, !c.live);
 };
 // Apple's speler: was de film geladen (klaar om te spelen)? Dan is sluiten altijd jouw keuze
 AV?.addListener('jeepCapVideoPlayerReady', () => { if (cur) cur.ready = true; if (cur?.start > 5) AV.setCurrentTime({ playerId: 'fullscreen', seektime: cur.start }).catch(() => {}); });
 AV?.addListener('jeepCapVideoPlayerExit', d => done(Number(d?.currentTime) || 0, false, 0, !!cur?.ready));
-AV?.addListener('jeepCapVideoPlayerEnded', () => done(0, true));
+AV?.addListener('jeepCapVideoPlayerEnded', () => done(undefined, true)); // geen plek bekend: Apple's speler is echt aan het einde
 VLC?.addListener('exit', d => done(Number(d?.currentTime) || 0, false, Number(d?.duration) || 0, !!d?.user));
-VLC?.addListener('ended', () => done(0, true));
+// VLC ziet een verbroken verbinding ook als "afgelopen": de plek en lengte meesturen, de film/zender beslist zelf
+VLC?.addListener('ended', d => done(Number(d?.currentTime) || 0, true, Number(d?.duration) || 0));
 VLC?.addListener('airplay', d => { const c = cur; cur = null; c?.airplay?.(Number(d?.currentTime) || 0); });
 VLC?.addListener('pip', d => { const c = cur; cur = null; c?.pip?.(Number(d?.currentTime) || 0); });
 VLC?.addListener('zap', d => cur?.zap?.(Number(d?.dir) || 1));
@@ -141,9 +146,10 @@ playLive = function (item, ctx) {
     if (!url) { fail(busyMsg()); return; }
     startLive(i, url, false);
   };
+  let restarted = false; // "afgelopen" bij live = stream viel weg: één keer opnieuw verbinden
   const startLive = (i, url, otherAcc) => {
     const t0 = Date.now();
-    play({
+    const o = {
       url, title: tidyName(item.n), sub: 'Live', live: true,
       // Vegen in de speler: volgende/vorige zender uit dezelfde rij, zonder de speler te sluiten
       zap: async dir => {
@@ -166,7 +172,7 @@ playLive = function (item, ctx) {
         if (!user && pos >= 0.5 && run === playRun) {
           const r = await window.TVBackend.moved(url, `live/${item.id}.ts`, false);
           if (run !== playRun) return;
-          if (r === 'full') { fail('Iemand anders kijkt nu op dit account, en het andere account is ook bezet'); return; }
+          if (r === 'full' || r === 'brake') { fail(movedMsg(r)); return; }
           if (r) { toast('Verder op je andere account'); return startLive(i, r, true); }
           return;
         }
@@ -178,7 +184,23 @@ playLive = function (item, ctx) {
         if (alt) return startLive(i, alt, true);
         if (i + 1 < sources.length) { showCover(); tryIdx(i + 1); } else fail('Deze zender werkt nu niet');
       },
-    }, true); // Zenders altijd in VLC: Apple's speler haperde of gaf alleen het QuickTime-teken bij deze streams
+      // Live heeft geen einde: "afgelopen" = de stream viel weg
+      ended: async pos => {
+        if (pos != null && pos < 0.5) return o.exit(0, 0, false); // nooit beeld gehad: zoals een kapotte bron
+        if (run !== playRun) { window.TVBackend.release(url, false); return; }
+        const r = await window.TVBackend.moved(url, `live/${item.id}.ts`, false); // geeft het scherm ook vrij
+        if (run !== playRun) { if (r && r !== 'full' && r !== 'brake') window.TVBackend.release(r, 'now'); return; }
+        if (r === 'full' || r === 'brake') { fail(movedMsg(r)); return; }
+        if (r) { toast('Verder op je andere account'); return startLive(i, r, true); }
+        if (restarted) { fail('De zender viel weg'); return; }
+        restarted = true; showCover(); toast('Zender viel weg, opnieuw verbinden');
+        const next = await src('live', item.id, 'ts');
+        if (run !== playRun) { if (next) window.TVBackend.release(next, 'now'); return; }
+        if (!next) { fail(busyMsg()); return; }
+        startLive(i, next, otherAcc);
+      },
+    };
+    play(o, true); // Zenders altijd in VLC: Apple's speler haperde of gaf alleen het QuickTime-teken bij deze streams
   };
   tryIdx(0);
 };
@@ -256,17 +278,15 @@ playVod = function (o) {
     if (i > 0) toast('Andere versie geprobeerd');
     const t0 = Date.now();
     let played = false, lastDur = o.duration || 0;
-    play({
-      url, title: o.title, sub: o.sub || '', start: o.start || 0, duration: o.duration || 0, run,
-      series: o.kind === 'series', nextTitle: o.next ? (o.nextLabel || 'volgende') : '', castFirst,
-      exit: async (pos, dur, user) => {
+    const exit = async (pos, dur, user) => {
         // Halverwege weggegooid omdat iemand anders op dit account ging kijken? Verder op het andere account, zelfde plek
         if (!user && played && pos > 5 && !s.url && (!dur || pos < dur - 60) && run === playRun) {
           if (o.hist) saveHist({ ...o.hist, pos, dur: dur || lastDur });
           const r = await window.TVBackend.moved(picked, path, true);
           if (run !== playRun) return;
-          if (r === 'full') { fail('Iemand anders kijkt nu op dit account, en het andere account is ook bezet'); return; }
+          if (r === 'full' || r === 'brake') { fail(movedMsg(r)); return; }
           if (r) { toast('Verder op je andere account'); o.start = pos; sources.splice(i + 1, 0, { ...s, url: r, otherAcc: true, forced: true }); return tryIdx(i + 1); }
+          if (o.hist) toast('De verbinding viel weg. Verder kijken begint waar je was.');
           return;
         }
         if (!user && pos < 0.5 && Date.now() - t0 < 45000 && !played) {
@@ -280,11 +300,22 @@ playVod = function (o) {
         }
         window.TVBackend.release(picked, true);
         if (o.hist && pos > 5) saveHist({ ...o.hist, pos, dur: dur || o.duration || 0 });
-      },
+    };
+    play({
+      url, title: o.title, sub: o.sub || '', start: o.start || 0, duration: o.duration || 0, run,
+      series: o.kind === 'series', nextTitle: o.next ? (o.nextLabel || 'volgende') : '', castFirst,
+      exit,
       // Tussendoor bewaren (elke 10 s): ook als de app wordt afgesloten of de telefoon uitvalt, weet hij waar je was
       progress: (pos, dur) => { played = true; if (dur > 0) lastDur = dur; if (o.hist && pos > 5) saveHist({ ...o.hist, pos, dur: dur || lastDur }); },
-      // Afgelopen: als "helemaal gezien" bewaren (ook als de lengte onbekend was), zodat verder kijken de volgende aflevering neemt
-      ended: () => { window.TVBackend.release(picked, true); if (o.hist) { const d = lastDur || 1; saveHist({ ...o.hist, pos: d, dur: d }); } if (o.next) setTimeout(o.next, 600); },
+      // Afgelopen: alleen als we echt bij het einde zijn (binnen max(60 s, 3%) van de lengte, of bij de aftiteling met
+      // "volgende aflevering"; lengte onbekend: pas na 20 min). Anders viel de stream weg: zelfde weg als wegvallen
+      // (ander account / plek bewaren), en zeker niet de volgende aflevering starten.
+      ended: (pos, dur) => {
+        const D = dur || lastDur || o.duration || 0;
+        const atEnd = pos == null || (D > 0 ? pos >= D - Math.max(60, D * 0.03) || (o.next && pos >= D - 430) : pos >= 1200);
+        if (!atEnd) return exit(pos, dur || lastDur, false);
+        window.TVBackend.release(picked, true); if (o.hist) { const d = lastDur || D || 1; saveHist({ ...o.hist, pos: d, dur: d }); } if (o.next) setTimeout(o.next, 600);
+      },
     }, true);
   };
   tryIdx(0);
@@ -295,6 +326,8 @@ playArchive = async function (ch, p, dayLabel) {
   const at = p.at.replace(' ', ':').replace(/:(\d\d)$/, '-$1');
   const dur = Math.max(1, Math.ceil((p.e - p.s) / 60)) + 2;
   const url = await window.TVBackend.pick(`timeshift/${dur}/${at}/${ch.id}.m3u8`, true);
+  // Alles bezet of noodrem aan: melden, geen speler (anders werd het "archive/undefined.undefined")
+  if (!url) { fail(busyMsg()); return; }
   playVod({ kind: 'archive', url, start: 0, duration: 0, title: p.t, sub: `${tidyName(ch.n)} · ${dayLabel} ${hhmm(p.s)}`, favKey: null, hist: null });
 };
 })();

@@ -52,6 +52,17 @@ function apiURL(params, c = catalogAcc()) {
 const cache = new Map();
 // Lege film-info ("info": []) geeft de aanbieder soms als het druk is: niet bewaren, na 10 min opnieuw proberen
 const weakInfo = (key, v) => /^vi:/.test(key) && (!v || !v.info || Array.isArray(v.info));
+// Serie echt geopend en de bewaarde afleveringen zijn ouder dan 3 uur: vers ophalen (nieuwe afleveringen), hooguit 5 s wachten
+async function freshSeries(k, id, pr) {
+  const old = await pr, e = cache.get(k);
+  if (!old || !e || Date.now() - e.t < 3 * 3600e3 || braked()) return old;
+  const fresh = api({ action: 'get_series_info', series_id: id, _bg: 'now', _tag: k + ':vers' }).then(v => {
+    if (v && v.episodes) { cache.set(k, { t: Date.now(), p: Promise.resolve(v) }); idb.set((cfg ? cfg.username : '') + '|' + k, { t: Date.now(), v }); }
+    return v;
+  });
+  const v = await Promise.race([fresh.catch(() => null), new Promise(r => setTimeout(() => r(null), 5000))]);
+  return v && v.episodes ? v : old;
+}
 function cached(key, fn, disk = false, ttl = TTL) {
   const dkey = () => (cfg ? cfg.username : '') + '|' + key;
   const refresh = hit => {
@@ -93,14 +104,20 @@ async function api(params) {
       const run = params._bg === 'now' || params._tag ? (fn => fn()) : limited;
       return await run(async () => {
         const r = await realFetch(apiURL(params), { signal: AbortSignal.timeout(!params.category_id && /streams$|^get_series$/.test(params.action || '') ? 120000 : params._bg === 'now' ? 10000 : 30000) });
-        noteHealth(true);
-        if (!r.ok) throw new Error('API ' + r.status);
-        return r.json();
+        // Weigering (403/429/5xx/509...) telt mee voor de noodrem, net als op de pc
+        if (!r.ok) { if (isReject(r.status)) noteReject('lijst ' + r.status); const err = new Error('API ' + r.status); err.status = r.status; throw err; }
+        const j = await r.json();
+        noteHealth(true); // alleen een echt goed antwoord telt als "verbonden"
+        return j;
       });
     } catch (e) {
-      if (e?.name === 'TypeError' || /fetch failed|timeout|abort/i.test(String(e?.message || e))) noteHealth(false);
+      const txt = (e?.name || '') + ' ' + String(e?.message || e);
+      // Geen antwoord / hangende verbinding (typisch voor een blokkade) = ook een weigering
+      const dead = e?.name === 'TypeError' || /fetch failed|load failed|network|timeout|timed out|abort/i.test(txt);
+      if (dead) { noteHealth(false); noteReject('geen antwoord'); }
+      // Noodrem aan of duidelijk geweigerd: meteen stoppen, niet nog eens proberen (dat maakt een blokkade alleen erger).
       // Wat jij aantikt: geen antwoord = niet nog eens proberen (anders sta je een minuut naar een laadscherm te kijken)
-      if (attempt >= 1 || (params._bg === 'now' && /timeout|abort|fetch failed/i.test(String(e?.message || e?.name || e)))) throw e;
+      if (attempt >= 1 || braked() || (e?.status && e.status < 500) || e?.status === 509 || e?.status === 512 || (params._bg === 'now' && dead)) throw e;
       await new Promise(r => setTimeout(r, 3000));
     }
   }

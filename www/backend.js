@@ -52,6 +52,17 @@ function apiURL(params, c = catalogAcc()) {
 const cache = new Map();
 // Lege film-info ("info": []) geeft de aanbieder soms als het druk is: niet bewaren, na 10 min opnieuw proberen
 const weakInfo = (key, v) => /^vi:/.test(key) && (!v || !v.info || Array.isArray(v.info));
+// Serie echt geopend en de bewaarde afleveringen zijn ouder dan 3 uur: vers ophalen (nieuwe afleveringen), hooguit 5 s wachten
+async function freshSeries(k, id, pr) {
+  const old = await pr, e = cache.get(k);
+  if (!old || !e || Date.now() - e.t < 3 * 3600e3 || braked()) return old;
+  const fresh = api({ action: 'get_series_info', series_id: id, _bg: 'now', _tag: k + ':vers' }).then(v => {
+    if (v && v.episodes) { cache.set(k, { t: Date.now(), p: Promise.resolve(v) }); idb.set((cfg ? cfg.username : '') + '|' + k, { t: Date.now(), v }); }
+    return v;
+  });
+  const v = await Promise.race([fresh.catch(() => null), new Promise(r => setTimeout(() => r(null), 5000))]);
+  return v && v.episodes ? v : old;
+}
 function cached(key, fn, disk = false, ttl = TTL) {
   const dkey = () => (cfg ? cfg.username : '') + '|' + key;
   const refresh = hit => {
@@ -93,14 +104,20 @@ async function api(params) {
       const run = params._bg === 'now' || params._tag ? (fn => fn()) : limited;
       return await run(async () => {
         const r = await realFetch(apiURL(params), { signal: AbortSignal.timeout(!params.category_id && /streams$|^get_series$/.test(params.action || '') ? 120000 : params._bg === 'now' ? 10000 : 30000) });
-        noteHealth(true);
-        if (!r.ok) throw new Error('API ' + r.status);
-        return r.json();
+        // Weigering (403/429/5xx/509...) telt mee voor de noodrem, net als op de pc
+        if (!r.ok) { if (isReject(r.status)) noteReject('lijst ' + r.status); const err = new Error('API ' + r.status); err.status = r.status; throw err; }
+        const j = await r.json();
+        noteHealth(true); // alleen een echt goed antwoord telt als "verbonden"
+        return j;
       });
     } catch (e) {
-      if (e?.name === 'TypeError' || /fetch failed|timeout|abort/i.test(String(e?.message || e))) noteHealth(false);
+      const txt = (e?.name || '') + ' ' + String(e?.message || e);
+      // Geen antwoord / hangende verbinding (typisch voor een blokkade) = ook een weigering
+      const dead = e?.name === 'TypeError' || /fetch failed|load failed|network|timeout|timed out|abort/i.test(txt);
+      if (dead) { noteHealth(false); noteReject('geen antwoord'); }
+      // Noodrem aan of duidelijk geweigerd: meteen stoppen, niet nog eens proberen (dat maakt een blokkade alleen erger).
       // Wat jij aantikt: geen antwoord = niet nog eens proberen (anders sta je een minuut naar een laadscherm te kijken)
-      if (attempt >= 1 || (params._bg === 'now' && /timeout|abort|fetch failed/i.test(String(e?.message || e?.name || e)))) throw e;
+      if (attempt >= 1 || braked() || (e?.status && e.status < 500) || e?.status === 509 || e?.status === 512 || (params._bg === 'now' && dead)) throw e;
       await new Promise(r => setTimeout(r, 3000));
     }
   }
@@ -687,55 +704,129 @@ async function liveCountry(code) {
 
 // ---------- Zoeken: beste match, nieuwste of meest bekeken; Nederlands gaat voor ----------
 const fold = s => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
-function matchScore(name, needle) { return matchFolded(fold(name), needle); }
+// Zoekvorm (zoekterm én titels): accenten weg, æ→ae, œ→oe, ß→ss, ø→o, & → and (en "en" = "and"), leestekens → spatie.
+// Zo vindt "spider man" en "spiderman" ook "Spider-Man", "mission impossible" "Mission: Impossible", "aeon flux" "Æon Flux".
+const LIG = { 'æ': 'ae', 'œ': 'oe', 'ß': 'ss', 'ø': 'o', 'đ': 'd', 'ð': 'd', 'þ': 'th', 'ł': 'l', 'ı': 'i' };
+const snorm = s => {
+  let t = String(s || '').toLowerCase();
+  t = /[^\x00-\x7f]/.test(t) ? t.normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[æœßøđðþłı]/g, c => LIG[c]).replace(/&/g, ' and ').replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ')
+    : (t.indexOf('&') < 0 ? t : t.replace(/&/g, ' and ')).replace(/[^a-z0-9]+/g, ' ');
+  t = t.trim();
+  return t.indexOf('en') < 0 ? t : t.replace(/\ben\b/g, 'and');
+};
+const YEAR_ONLY = /^ (19|20)\d\d$/;
+function matchScore(name, needle) { return matchFolded(snorm(name), needle); }
+// n en needle allebei in zoekvorm. Ook zonder spaties vergelijken ("spiderman" = "spider man")
 function matchFolded(n, needle) {
   if (n === needle) return 100;
-  if (n.startsWith(needle)) return 85;
+  if (n.startsWith(needle)) return YEAR_ONLY.test(n.slice(needle.length)) ? 95 : 85;
   const i = n.indexOf(needle);
-  if (i > 0) return /[a-z0-9]/.test(n[i - 1]) ? 45 : 70;
-  const words = needle.split(/\s+/).filter(Boolean);
+  if (i > 0) return n[i - 1] === ' ' ? 70 : 45;
+  const nc = needle.indexOf(' ') < 0 ? needle : needle.replace(/ /g, '');
+  if (nc.length >= 3) {
+    const c = n.replace(/ /g, '');
+    if (c === nc) return 98;
+    if (c.startsWith(nc)) return 80;
+    if (c.includes(nc)) return 40;
+  }
+  const words = needle.split(' ');
   return words.length > 1 && words.every(w => n.includes(w)) ? 30 : 0;
 }
 
 // ---- Tikfouten: "zigo sprot" vindt toch "Ziggo Sport" ----
 // Afstand tussen twee woorden (letters vervangen/toevoegen/weglaten/omdraaien), stopt vroeg boven max
+// (drie hergebruikte rijen in plaats van steeds nieuwe lijstjes: dit draait voor tienduizenden woorden per zoekopdracht)
+let edRows = [new Int32Array(64), new Int32Array(64), new Int32Array(64)];
 function editDistance(a, b, max) {
   const la = a.length, lb = b.length;
   if (Math.abs(la - lb) > max) return max + 1;
-  let prev2 = null, prev = Array.from({ length: lb + 1 }, (_, j) => j);
+  if (edRows[0].length <= lb) edRows = [0, 1, 2].map(() => new Int32Array(lb * 2 + 2));
+  let [prev2, prev, cur] = edRows;
+  for (let j = 0; j <= lb; j++) prev[j] = j;
   for (let i = 1; i <= la; i++) {
-    const cur = [i]; let rowMin = i;
+    const ai = a.charCodeAt(i - 1), ap = i > 1 ? a.charCodeAt(i - 2) : -1;
+    cur[0] = i; let rowMin = i;
     for (let j = 1; j <= lb; j++) {
-      let v = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
-      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) v = Math.min(v, prev2[j - 2] + 1);
+      const bj = b.charCodeAt(j - 1);
+      let v = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ai === bj ? 0 : 1));
+      if (i > 1 && j > 1 && ai === b.charCodeAt(j - 2) && ap === bj) v = Math.min(v, prev2[j - 2] + 1);
       cur[j] = v; if (v < rowMin) rowMin = v;
     }
     if (rowMin > max) return max + 1;
-    prev2 = prev; prev = cur;
+    const r = prev2; prev2 = prev; prev = cur; cur = r;
   }
   return prev[lb];
 }
 const maxTypos = len => len >= 7 ? 2 : len >= 4 ? 1 : 0;
-// Zoekindex per lijst (één keer opgebouwd): voorgevouwen namen + woord → items
+// Zoekindex per lijst (één keer opgebouwd, in stukjes zodat de telefoon niet hapert): alle namen in zoekvorm,
+// achter elkaar in één lange tekst (met en zonder spaties; zoeken = één snelle indexOf), plus woord → items voor tikfouten
+// Even loslaten zodat scherm en vinger voorgaan (pc: setImmediate; telefoon: MessageChannel, zonder de 4 ms van setTimeout)
+const pause = typeof setImmediate === 'function' ? () => new Promise(r => setImmediate(r))
+  : typeof MessageChannel === 'function' ? (() => { const ch = new MessageChannel(), q = []; ch.port1.onmessage = () => q.shift()?.(); return () => new Promise(r => { q.push(r); ch.port2.postMessage(0); }); })()
+  : () => new Promise(r => setTimeout(r, 0));
 function searchIndex(type, arr) {
-  return memo(arr, 'idx', () => {
-    const names = arr.map(x => fold(type === 'live' ? channelName(x.raw) : x.n));
-    const tok = new Map();
-    names.forEach((n, i) => { for (const w of new Set(n.split(/[^a-z0-9]+/))) if (w.length >= 2) { let l = tok.get(w); if (!l) tok.set(w, l = []); l.push(i); } });
-    return { names, tok, words: [...tok.keys()], fuzzy: new Map() };
+  return memo(arr, 'idx', async () => {
+    const n = arr.length, CH = 6000, names = new Array(n), comp = new Array(n), starts = new Int32Array(n), cstarts = new Int32Array(n);
+    let pos = 1, cpos = 1;
+    for (let i = 0; i < n; i++) {
+      if (i % CH === CH - 1) await pause();
+      const s = snorm(type === 'live' ? channelName(arr[i].raw) : arr[i].n), c = s.indexOf(' ') < 0 ? s : s.replace(/ /g, '');
+      names[i] = s; comp[i] = c; starts[i] = pos; cstarts[i] = cpos; pos += s.length + 1; cpos += c.length + 1;
+    }
+    await pause();
+    const idx = { names, big: '\n' + names.join('\n') + '\n', bigC: '\n' + comp.join('\n') + '\n', starts, cstarts, keys: new Array(n), fuzzy: new Map() };
+    // Woordenlijst voor tikfouten daarna op de achtergrond (zoeken hoeft daar niet op te wachten)
+    idx.tokP = (async () => {
+      const tok = new Map();
+      for (let i = 0; i < n; i++) {
+        if (i % CH === CH - 1) await pause();
+        const ws = names[i].split(' ');
+        for (let k = 0; k < ws.length; k++) { const w = ws[k]; if (w.length < 2 || ws.indexOf(w) < k) continue; const l = tok.get(w); if (l) l.push(i); else tok.set(w, [i]); }
+      }
+      idx.tok = tok; idx.words = [...tok.keys()];
+    })();
+    return idx;
   });
 }
-function fuzzyHits(idx, needle) {
-  if (idx.fuzzy.has(needle)) return idx.fuzzy.get(needle);
-  const parts = needle.split(/[^a-z0-9]+/).filter(w => w.length >= 2);
-  let result = null;
-  for (const t of parts) {
-    const d = maxTypos(t.length), set = new Set();
-    for (const w of idx.words) {
-      let hit = w.startsWith(t);
-      if (!hit && d) hit = editDistance(t, w, d) <= d || (w.length > t.length + 1 && t.length >= 4 && editDistance(t, w.slice(0, t.length), 1) <= 1);
-      if (hit) for (const i of idx.tok.get(w)) set.add(i);
+// Welk item hoort bij plek p in de lange tekst (binair zoeken)
+function idxAt(starts, p) { let lo = 0, hi = starts.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (starts[m] <= p) lo = m; else hi = m - 1; } return lo; }
+// Alle items die bij de zoekterm passen, met score. Eén teken: alleen titels die zo heten of zo beginnen ("M", "9")
+function scanIndex(idx, needle) {
+  const cand = new Set(), { big, bigC, starts, cstarts } = idx;
+  const each = (hay, st, s, off = 0) => { for (let p = hay.indexOf(s); p >= 0; p = hay.indexOf(s, p + 1)) cand.add(idxAt(st, p + off)); };
+  if (needle.length === 1) { each(big, starts, '\n' + needle + ' ', 1); each(big, starts, '\n' + needle + '\n', 1); }
+  else {
+    each(big, starts, needle);
+    const nc = needle.replace(/ /g, '');
+    if (nc.length >= 3) each(bigC, cstarts, nc);
+    const words = needle.split(' ');
+    if (words.length > 1) {
+      const longest = words.reduce((a, b) => b.length > a.length ? b : a), extra = new Set();
+      for (let p = big.indexOf(longest); p >= 0; p = big.indexOf(longest, p + 1)) extra.add(idxAt(starts, p));
+      for (const i of extra) if (!cand.has(i) && words.every(w => idx.names[i].includes(w))) cand.add(i);
     }
+  }
+  const out = [];
+  for (const i of cand) { const s = matchFolded(idx.names[i], needle); if (s) out.push([i, s]); }
+  return out;
+}
+// Async en in stukjes: op de telefoon blijft het scherm zo vloeiend terwijl hij tikfouten zoekt
+async function fuzzyHits(idx, needle) {
+  if (idx.fuzzy.has(needle)) return idx.fuzzy.get(needle);
+  const parts = needle.split(' ').filter(w => w.length >= 2);
+  let result = null, work = 0;
+  const tick = () => ++work % 20000 === 0;
+  // Woorden per lengte (eenmalig per index): alleen woorden van ongeveer dezelfde lengte gaan langs de tikfoutentest
+  const byLen = idx.byLen ||= idx.words.reduce((m, w) => { const l = m.get(w.length); if (l) l.push(w); else m.set(w.length, [w]); return m; }, new Map());
+  for (const t of parts) {
+    const d = maxTypos(t.length), set = new Set(), add = w => { for (const i of idx.tok.get(w)) set.add(i); };
+    for (const w of idx.words) {
+      if (tick()) await pause();
+      if (w.startsWith(t)) add(w);
+      // Begin van een langer woord met één tikfout ("zigo" → "ziggosport")
+      else if (d && w.length > t.length + 1 && t.length >= 4 && editDistance(t, w.slice(0, t.length), 1) <= 1) add(w);
+    }
+    if (d) for (let L = t.length - d; L <= t.length + d; L++) for (const w of byLen.get(L) || []) { if (tick()) await pause(); if (!w.startsWith(t) && editDistance(t, w, d) <= d) add(w); }
     result = result ? new Set([...result].filter(i => set.has(i))) : set;
     if (!result.size) break;
   }
@@ -789,21 +880,22 @@ async function top10(type) {
 
 const SEARCH_SKIP = new Set(['AR', 'TR', 'IN', 'IR', 'SO', 'AL', 'KO', 'ASIA', 'RUS', 'SR', 'EXYU']);
 async function search(query, sort = 'match') {
-  const needle = fold(query).trim();
+  const needle = snorm(query);
   const out = { live: [], vod: [], series: [] };
-  if (needle.length < 2) return out;
+  if (!needle) return out;
   for (const t of ['live', 'vod', 'series']) {
     const catById = new Map((await categories(t)).map(c => [c.id, c]));
-    const all = await list(t);
-    const idx = searchIndex(t, all);
-    let found = [];
-    idx.names.forEach((n, i) => { const s = matchFolded(n, needle); if (s) found.push([i, s]); });
+    // (telefoon: searchList = de complete lijst pas als de index daarvan klaar is, tot dan de Nederlandse)
+    const all = await (typeof searchList === 'function' ? searchList : list)(t);
+    const idx = await searchIndex(t, all);
+    let found = scanIndex(idx, needle);
     // Films/series uit Arabische, Turkse, Indiase enz. categorieën niet (populaire titels staan ook in de NL/Engelse lijsten)
     if (t !== 'live') found = found.filter(([i]) => !SEARCH_SKIP.has(catById.get(all[i].c)?.code));
-    // Weinig of niets gevonden? Dan ook met tikfouten zoeken
-    if (found.length < 8) {
+    // Weinig of niets gevonden? Dan ook met tikfouten zoeken (niet bij één teken: dan alleen precies die titel)
+    if (found.length < 8 && needle.length >= 2) {
       const have = new Set(found.map(([i]) => i));
-      for (const i of fuzzyHits(idx, needle)) if (!have.has(i)) found.push([i, 25]);
+      await idx.tokP;
+      for (const i of await fuzzyHits(idx, needle)) if (!have.has(i)) found.push([i, 25]);
     }
     let hits;
     if (t === 'live') {
@@ -824,14 +916,16 @@ async function search(query, sort = 'match') {
       // Zelfde titel in meerdere talen/versies: alleen de beste (Nederlandse) versie
       const nlSet = await nlCatSet(t), groups = new Map();
       for (const [i, s] of found) {
-        const x = all[i], k = titleKey(x.n);
+        const x = all[i], k = idx.keys[i] ??= titleKey(x.n);
         const g = groups.get(k) || { v: [], s: 0 };
         g.v.push(x); g.s = Math.max(g.s, s); groups.set(k, g);
       }
       looseMerge(groups, (into, from) => { into.v.push(...from.v); into.s = Math.max(into.s, from.s); });
       hits = [...groups.values()].map(g => { const x = bestVersion(g.v, nlSet); return { ...x, nl: nlSet.has(x.c) ? 1 : 0, base: g.s }; });
     }
-    for (const x of hits) { x.score = x.base + x.nl * 12; x.v = t === 'live' ? viewTrend(`live:${x.id}`) : popScore(t, x); delete x.base; }
+    // Populariteit (duur om uit te rekenen) alleen voor alles als daarop gesorteerd wordt, anders alleen voor de 80 die je ziet
+    const pop = sort === 'popular', vOf = x => { x.v = t === 'live' ? viewTrend(`live:${x.id}`) : popScore(t, x); };
+    for (const x of hits) { x.score = x.base + x.nl * 12; delete x.base; if (pop) vOf(x); }
     const byMatch = (a, b) => b.score - a.score || a.n.length - b.n.length;
     const cmp = {
       match: byMatch,
@@ -839,6 +933,7 @@ async function search(query, sort = 'match') {
       popular: (a, b) => b.nl - a.nl || b.v - a.v || byMatch(a, b),
     }[sort] || byMatch;
     out[t] = hits.sort(cmp).slice(0, 80);
+    if (!pop) out[t].forEach(vOf);
   }
   return out;
 }
@@ -1396,6 +1491,27 @@ const CAT_GENRES = {
 const PROV_GENRES = { docu: /DOCU/i, kids: /ANIMA|FAMIL|KIDS|KINDER/i, actie: /ACTION|ACTIE|AVONTUUR|ADVENTURE/i, komedie: /COM[EÉ]D|KOMEDIE/i, horror: /HORROR/i, thriller: /THRILLER/i, misdaad: /CRIME|MISDAAD|MYSTER/i, romantiek: /ROMAN/i, oorlog: /\bWAR\b|OORLOG/i };
 const DOCU_PLOT = /documentaire|docuserie|docu-serie|getuigenissen|archiefbeelden|documentary|docuseries/i;
 const NL_SPOKEN = /NL GESPROKEN|\bNL DUB|VLAAMS|\bNL AUDIO/i, NL_SPOKEN_CAT = /GESPROKEN|NPO|VTM|STREAMZ|BELGIUM/i;
+// Omroep-categorieën (NPO, VTM...) zenden ook buitenlandse series uit: met een ander land in de titel telt het niet als Nederlands
+const NL_BROADCAST_CAT = /NPO|VTM|STREAMZ|BELGIUM/i, FOREIGN_TITLE = /\b(UK|USA|US|British|Australi\w*)\b/i;
+// Beschrijving die zegt dat het Nederlands/Vlaams is (voor nieuwe titels die JustWatch nog niet kent, bijv. een Videoland Original)
+const NL_PLOT = /\b(nederland\w*|vlaanderen|vlaams\w*|belgi(e|ë|sch|sche)(?![a-z])|videoland original|npo|nos|bnnvara|avrotros|kro-ncrv|kro|ncrv|vpro|ntr|omroep(en)?(?![a-z])|rtl ?(4|5|7|8|z|xl|nieuws)|sbs ?6|net ?5|vtm|vrt|streamz|amsterdam\w*|rotterdam\w*|utrecht\w*|den haag|haagse|brabant\w*|limburg\w*|friesland|groning\w*|antwerp\w*|brussel(se)?|gent)(?![a-z0-9])/i;
+// Nederlandse titel (bij Videoland/NLZIET, of als JustWatch niet bereikbaar is); niet als er een buitenlandse versie of
+// Engelse oorspronkelijke titel bij staat ("De Verraders UK", "Zo Wordt Het Gemaakt (Inside the Factory)")
+const NOT_NL_TITLE = /\b(UK|USA|US|Australi\w*|Amerika\w*)\b|\([^)]*[a-z][^)]*\)/i;
+const NL_TITLE = /^(de|het|een) |\b(het|een|niet|naar|mijn|jouw|zonder|tussen|nooit|geen|onze|ons|wij|jij|ik|zijn|alles|weten|wat|waar|hoe|van de|en de|op de|in de|met de|voor de|uit de|aan de|bij de)\b/i;
+// JustWatch-titel ↔ eigen titel: zelfde naam (titel of originele titel) en, als allebei een jaartal hebben, hooguit 1 jaar
+// verschil. strict (Nederland): zonder jaartal alleen een duidelijke naam (2+ woorden), "Nina" of "Home" is te algemeen.
+const jwKey = n => popKey(String(n || '').replace(/&/g, ' and ').replace(/[æÆ]/g, 'ae').replace(/[œŒ]/g, 'oe').replace(/ß/g, 'ss').replace(/[øØ]/g, 'o')).replace(/\ben\b/g, 'and');
+const itemYear = x => nameYear(x.n) || Number(String(x.y || '').slice(0, 4)) || 0;
+function jwMatcher(jw, t, strict) {
+  const want = new Map();
+  for (const j of jw) if (j.t === t) for (const n of new Set([j.n, j.o])) { const k = n && jwKey(n); if (!k) continue; const l = want.get(k); if (l) l.push(j); else want.set(k, [j]); }
+  return x => {
+    const k = jwKey(x.n), l = want.get(k); if (!l) return false;
+    const y = itemYear(x);
+    return l.some(j => y && j.y ? Math.abs(y - j.y) <= 1 : !strict || (k.includes(' ') && k.length >= 8));
+  };
+}
 // Landen in de keuzelijst (Zoeken): Nederland, België en westerse landen. Arabisch, Turks, Indiaas enz. niet apart
 // (wat daarvan populair is staat toch in de Nederlandse/Engelse lijsten)
 const BROWSE_LANDS = ['NL', 'BE', 'EN', 'DE', 'FR', 'ES', 'IT', 'PT', 'PL', 'GR', 'DK', 'NO', 'SW', 'SE', 'SCAN', 'BR'];
@@ -1422,10 +1538,16 @@ async function browse(land, genre) {
   land = String(land || 'NL').toUpperCase(); genre = String(genre || '');
   const out = { live: [], series: [], vod: [] };
   const jwg = JW_GENRES[genre], catRe = CAT_GENRES[genre];
-  const both = f => Promise.all([jwList({ ...f, objectTypes: ['MOVIE'] }), jwList({ ...f, objectTypes: ['SHOW'] })]).then(a => a.flat()).catch(() => []);
+  // Per soort (film/serie): lukt JustWatch niet (geen antwoord), dan ok[t] = false en kiezen we zonder JustWatch
+  const jwOne = f => jwList(f).catch(e => /leeg/.test(String(e?.message)) ? [] : null);
+  const both = async f => { const [m, s] = await Promise.all([jwOne({ ...f, objectTypes: ['MOVIE'] }), jwOne({ ...f, objectTypes: ['SHOW'] })]); return Object.assign([...(m || []), ...(s || [])], { ok: { vod: !!m, series: !!s } }); };
   // Nederland = Nederlandse en Vlaamse producties (met soort: alleen die soort). Ander land: wereldwijd populair van die soort.
   const NL = land === 'NL', where = NL ? { productionCountries: ['NL', 'BE'] } : {};
-  let jw = jwg ? await both({ genres: jwg, ...where }) : NL ? await both(where) : null;
+  // Nederland met soort: ook alle Nederlandse/Belgische producties (zelfde lijst als Nederland zonder soort, 1 dag bewaard),
+  // om te weten of een titel die de aanbieder als die soort aanmerkt Nederlands is
+  let [jw, jwNL] = await Promise.all([jwg ? both({ genres: jwg, ...where }) : NL ? both(where) : null, NL && jwg ? both(where) : null]);
+  if (!jwg) jwNL = jw;
+  const jwOk = jw?.ok || {};
   // Buitenland: kids = tekenfilm én familie (JustWatch zet ook sitcoms bij familie)
   if (genre === 'kids' && jw) jw = jw.filter(x => (x.g.includes('fml') || (NL && x.g.includes('ani'))) && !x.g.some(g => ['cmy', 'rly', 'crm', 'hrr', 'trl'].includes(g)) || (x.g.includes('ani') && x.g.includes('fml')));
   // Echte documentaires, geen speelfilm (JustWatch zet die soms ook bij docu). Buitenland strenger (daar veel reality)
@@ -1454,21 +1576,34 @@ async function browse(land, genre) {
       else { out.more = true; pool = (await Promise.all(ps.map(p => Promise.race([p, Promise.resolve(null)])))).filter(Boolean).flat(); }
     }
     let pick;
-    if (jw) {
-      const want = new Map();
-      for (const j of jw) if (j.t === t) for (const n of [j.n, j.o]) { const k = n && popKey(n); if (k && !want.has(k)) want.set(k, j); }
-      pick = pool.filter(x => { const j = want.get(popKey(x.n)); if (!j) return false; const y = nameYear(x.n); return !y || !j.y || Math.abs(y - j.y) <= 1; });
-      // Categorie die het al zegt (Kids, Docu...). Bij Nederland alleen wat Nederlands gesproken is
-      if (catRe) pick = pick.concat(pool.filter(x => catFits(x) && (!NL || NL_SPOKEN.test(x.n))));
-      // Nieuw en (nog) niet bij JustWatch: wat de aanbieder zelf als die soort aanmerkt. Bij Nederland niet wat
-      // JustWatch wél kent als buitenlandse titel van die soort (dan is het geen Nederlandse)
+    const jwHere = jw && jwOk[t];
+    if (NL) {
+      // Nederland: alleen wat écht Nederlands/Vlaams is. Volgens JustWatch (Nederlandse/Belgische productie, op naam + jaartal),
+      // of volgens de aanbieder: Nederlands gesproken (naam/categorie) of een beschrijving die het zegt ("Videoland Original",
+      // "Nederlandse", NPO...). Buitenlandse titels in Nederlandse categorieën (Netflix, Videoland...) dus niet.
+      const catName = x => catById.get(x.c)?.name || '';
+      const nlProd = jwNL && jwNL.ok?.[t] ? jwMatcher(jwNL, t, true) : () => false;
+      const dutch = x => NL_SPOKEN.test(x.n) || (NL_SPOKEN_CAT.test(catName(x)) && !(NL_BROADCAST_CAT.test(catName(x)) && FOREIGN_TITLE.test(x.n)))
+        || (!!x.p && NL_PLOT.test(x.p)) || nlProd(x)
+        // Nederlandse titel bij Videoland/NLZIET (die vertalen buitenlandse titels niet, Netflix en Disney+ wel)
+        || (NL_TITLE.test(x.n) && !NOT_NL_TITLE.test(x.n) && /VIDEOLAND|NLZIET|NPO/.test(catName(x)));
+      // Soort volgens de aanbieder: categorie, genre bij de serie, of (docu) de beschrijving
       const pg = PROV_GENRES[genre];
-      if (pg && t === 'series') {
-        const foreign = NL ? new Set((await both({ genres: jwg })).filter(j => j.t === t).flatMap(j => [j.n, j.o]).filter(Boolean).map(popKey)) : new Set();
-        pick = pick.concat(pool.filter(x => (x.g ? pg.test(x.g) : genre === 'docu' && DOCU_PLOT.test(x.p || '')) && !foreign.has(popKey(x.n)) && !want.has(popKey(x.n))));
-      }
-      if (!genre && land === 'NL') pick = pick.concat(pool.filter(x => NL_SPOKEN.test(x.n) || NL_SPOKEN_CAT.test(catById.get(x.c)?.name || '')));
-    } else pick = genre ? pool.filter(catFits) : pool;
+      const fits = x => catFits(x) || (x.g ? !!pg && pg.test(x.g) : genre === 'docu' && DOCU_PLOT.test(x.p || ''));
+      const isJw = jwHere ? jwMatcher(jw, t, true) : null;
+      if (isJw && jwg) pick = pool.filter(x => isJw(x) || (fits(x) && dutch(x)));
+      // Soort zonder JustWatch-soort (Kerst...): JustWatch (alle Nederlandse producties) zegt alleen of het Nederlands is
+      else if (isJw) pick = pool.filter(x => (!genre || fits(x)) && (isJw(x) || dutch(x)));
+      // JustWatch niet bereikbaar: op categorie, naam en beschrijving (en een Nederlandse titel)
+      else pick = pool.filter(x => (!genre || fits(x)) && (dutch(x) || (NL_TITLE.test(x.n) && !NOT_NL_TITLE.test(x.n))));
+    } else if (genre) {
+      // Ander land: JustWatch (wereldwijd populair van die soort) + categorieën die het zeggen
+      const isJw = jwHere ? jwMatcher(jw, t, false) : () => false;
+      pick = pool.filter(x => isJw(x) || catFits(x));
+      // Nieuw en (nog) niet bij JustWatch: wat de aanbieder zelf als die soort aanmerkt
+      const pg = PROV_GENRES[genre];
+      if (pg && t === 'series') pick = pick.concat(pool.filter(x => (x.g ? pg.test(x.g) : genre === 'docu' && DOCU_PLOT.test(x.p || '')) && !isJw(x) && !catFits(x)));
+    } else pick = pool;
     // Zelfde titel in meerdere versies: één (de beste)
     const nlSet = await nlCatSet(t), groups = new Map();
     for (const x of pick) { const k = titleKey(x.n); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(x); }
@@ -1514,9 +1649,28 @@ function concatStable(key, parts) {
   stable.set(key, { parts, arr });
   return arr;
 }
-const fullReady = {}, fullLoading = {};
+const fullReady = {}, fullLoading = {}, fullIndexed = {};
+// De complete lijst (~130.000 films) in stukjes omzetten (zelfde sleutel als fetchList(type)), zodat het scherm
+// tussendoor blijft bewegen. Daarna de zoekindex op de achtergrond; pas als die klaar is zoekt Zoeken in de hele lijst.
 function loadFull(type) {
-  return fullLoading[type] ||= fetchList(type).then(l => (fullReady[type] = l)).catch(e => { delete fullLoading[type]; throw e; });
+  return fullLoading[type] ||= cached(`l6:${type}:all`, async () => {
+    const raw = await api({ action: ACTION[type], category_id: '' });
+    const src = Array.isArray(raw) ? raw : [], out = [];
+    for (let i = 0; i < src.length; i++) {
+      if (i % 4000 === 3999) await pause();
+      if (!Number(src[i].is_adult)) out.push(slim(type, src[i]));
+    }
+    return out;
+  }, true, LIST_TTL).then(l => {
+    fullReady[type] = l;
+    searchIndex(type, l).then(() => { fullIndexed[type] = l; searchCache.clear(); }, () => {});
+    return l;
+  }).catch(e => { delete fullLoading[type]; throw e; });
+}
+// Zoeken: de complete lijst zodra de index daarvan klaar is, tot dan de Nederlandse (die is er al: geen wachten)
+async function searchList(type) {
+  if (type === 'live') return list('live');
+  return fullIndexed[type] || nlItems(type);
 }
 // Niet wachten tot alle ~40 categorieën binnen zijn (bij de eerste start duurde dat minuten, want de aanbieder mag
 // maar rustig gevraagd worden): wat er al is meteen tonen, de rest komt op de achtergrond binnen.
@@ -1629,7 +1783,7 @@ function warmUp() {
   categories('live').then(() => list('live')).then(() => liveHome())
     .then(quiet).then(() => route('/api/rows?type=vod', {}))
     .then(quiet).then(() => route('/api/rows?type=series', {}))
-    .then(async () => { for (const t of ['live', 'vod', 'series']) { await quiet(); searchIndex(t, await list(t)); } })
+    .then(async () => { for (const t of ['live', 'vod', 'series']) { await quiet(); await searchIndex(t, await searchList(t)); } })
     .catch(() => {});
 }
 
@@ -1651,10 +1805,11 @@ async function route(url, init) {
   }
   // Meter in Instellingen: kan de app bij de aanbieder? Bij twijfel hooguit eens per minuut kort kloppen (zonder inlog)
   if (p === '/api/health') {
-    if (cfg && healthView().state !== 'ok' && Date.now() - (route.probeAt || 0) > 60000) {
+    if (cfg && !braked() && healthView().state !== 'ok' && Date.now() - (route.probeAt || 0) > 60000) {
       route.probeAt = Date.now();
       let ok = false;
-      try { await realFetch(accBase(catalogAcc()) + '/', { method: 'HEAD', signal: AbortSignal.timeout(5000) }); ok = true; } catch {}
+      // Een weigering (403/429/5xx) is geen "verbonden"
+      try { const r = await realFetch(accBase(catalogAcc()) + '/', { method: 'HEAD', signal: AbortSignal.timeout(5000) }); ok = r.status === 401 || !isReject(r.status); } catch {}
       noteHealth(ok);
     }
     return healthView();
@@ -1755,7 +1910,7 @@ async function route(url, init) {
     // de eerste zoekopdracht op de achtergrond binnen; tot die er is zoeken we in de Nederlandse lijst.
     for (const t of ['vod', 'series']) if (!fullReady[t] && !fullLoading[t] && !braked()) loadFull(t).then(() => searchCache.clear(), () => {});
     const sort = p === '/api/search' ? (q.sort || 'match') : 'match';
-    const key = sort + '|' + fold(q.q || '').trim();
+    const key = sort + '|' + snorm(q.q || ''); // zelfde zoekvorm = zelfde antwoord ('spider-man' = 'spider man')
     if (!searchCache.has(key)) { searchCache.set(key, search(q.q, sort)); if (searchCache.size > 40) searchCache.delete(searchCache.keys().next().value); }
     const r = await searchCache.get(key);
     if (p === '/api/search') return r;
@@ -1793,7 +1948,7 @@ async function route(url, init) {
   if (p === '/api/vodinfo' || p === '/api/seriesinfo') {
     const vod = p === '/api/vodinfo', k = (vod ? 'vi:' : 'si:') + q.id;
     const pr = cached(k, () => api({ action: vod ? 'get_vod_info' : 'get_series_info', [vod ? 'vod_id' : 'series_id']: q.id, _bg: q.pre ? true : q.soft ? false : 'now', _tag: k }), true, vod ? 7 * 864e5 : 864e5);
-    if (!q.pre && !q.soft) { promoteApi(k); return pr; }
+    if (!q.pre && !q.soft) { promoteApi(k); return vod ? pr : freshSeries(k, q.id, pr); }
     if (q.soft) { pr.catch(() => {}); return (await Promise.race([pr.catch(() => null), new Promise(r => setTimeout(() => r(null), 4000))])) || { pending: 1 }; }
     pr.catch(() => {});
     return (await Promise.race([pr.catch(() => null), new Promise(r => setTimeout(() => r(null), 30))])) || { pending: 1 };
@@ -1830,6 +1985,7 @@ window.fetch = async (input, init = {}) => {
 // pick("live/123.ts") kiest het account (primair, of het andere als daar al iemand kijkt); failed(url) = dit account
 // gaf geen beeld (vol): de volgende keer meteen het andere.
 const urlAcc = new Map();
+const urlAt = new Map(); // wanneer dit adres gekozen werd
 // Elke verbinding van de speler wordt bijgehouden (zoals op de pc): nooit meer schermen per account openen dan mag.
 // Deze aanbieder blokkeert je internetadres als er veel "vol"-weigeringen binnenkomen.
 const urlHold = new Map();
@@ -1842,7 +1998,7 @@ async function pickURL(p, vod, avoid) {
   const r = await streamURL(p, { sticky: vod ? STICKY_VOD : STICKY_LIVE, avoid });
   if (r.full) return null; // alles bezet: niet proberen
   if (r.fresh) try { await connGate(); } catch { return null; }
-  urlAcc.set(r.url, r.acc);
+  urlAcc.set(r.url, r.acc); urlAt.set(r.url, Date.now());
   if (!urlHold.has(r.url)) urlHold.set(r.url, holdConn(r.acc, 0, lingerFor(p)));
   return r.url;
 }
@@ -1865,27 +2021,34 @@ window.TVBackend = {
   // now = meteen vrij (zappen: de nieuwe zender mag direct op hetzelfde account)
   release: (url, vod) => releaseURL(url, vod === 'now' ? 0 : vod ? T.holdFilm : T.holdLive),
   // Kreeg dit adres geen beeld? Als het account vol zat: één keer het andere account, alleen als dat vrij is
+  // Alleen een echt vol/weigerend account telt voor de noodrem: een versie die niet bestaat (404/time-out) niet,
+  // anders zetten 3 dode filmversies de rem er minutenlang op. (Geen antwoord/weigering telt accInfo zelf al.)
   failed: async (url, p, vod) => {
-    noteReject('telefoon: geen beeld');
-    const a = urlAcc.get(url); releaseURL(url, vod ? T.holdFilm : T.holdLive);
-    if (braked()) return null;
-    if (!a || accList().length < 2) return null;
-    const u = await accInfo(a, 0);
-    if (u && accValid(u) && (Number(u.active_cons) || 0) < (Number(u.max_connections) || 1)) return null;
+    const a = urlAcc.get(url), at = urlAt.get(url) || 0; releaseURL(url, vod ? T.holdFilm : T.holdLive);
+    if (braked() || !a) return null;
+    // Al recent (na het kiezen van dit adres) gevraagd? Dan dat antwoord gebruiken, geen extra vraag aan de aanbieder
+    const two = accList().length >= 2;
+    const u = await accInfo(a, Math.max(Date.now() - at, two ? 0 : 30000));
+    const full = !!u && (Number(u.active_cons) || 0) >= (Number(u.max_connections) || 1);
+    if (full) noteReject('telefoon: account vol');
+    if (braked() || !two) return null;
+    if (u && accValid(u) && !full) return null;
     markBusy(a);
     const next = await pickURL(p, vod, a);
     return next && next !== url ? next : null;
   },
   // Viel een lopende stream weg? Deze aanbieder gooit de oudste kijker eruit als iemand anders (bijv. UHF) op
   // hetzelfde account gaat kijken. Dan niet terugpakken (dan gooien jullie elkaar om de beurt eruit = blokkade),
-  // maar verder op het andere account. Geeft: nieuw adres, 'full' (alles bezet) of null (niet weggegooid).
+  // maar verder op het andere account. Geeft: nieuw adres, 'full' (alles bezet), 'brake' (noodrem: even pauze)
+  // of null (niet weggegooid).
   moved: async (url, p, vod) => {
     const a = urlAcc.get(url); releaseURL(url, 0);
     if (!a) return null;
+    if (braked()) return 'brake';
     const u = await accInfo(a, 0);
     if (!(u && (Number(u.active_cons) || 0) >= (Number(u.max_connections) || 1))) return null;
     plog('kick'); markBusy(a);
-    return (await pickURL(p, vod, a)) || 'full';
+    return (await pickURL(p, vod, a)) || (braked() ? 'brake' : 'full');
   },
   accounts: () => accList().length,
   paused: () => braked() ? brake.until : 0, // noodrem actief: tot wanneer (ms)
