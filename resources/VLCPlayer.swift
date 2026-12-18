@@ -12,6 +12,7 @@ import MobileVLCKit
 public class VLCPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
     public let identifier = "VLCPlayerPlugin"
     public let jsName = "VLCPlayer"
+    override public func load() { SelfTest.startIfWanted { [weak self] in self?.bridge?.viewController } }
     public let pluginMethods: [CAPPluginMethod] = [
         CAPPluginMethod(name: "play", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setTabBar", returnType: CAPPluginReturnPromise),
@@ -263,6 +264,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     }
     private func showHint(_ text: String) {
         hint.text = "  \(text)  "
+        hint.layer.removeAllAnimations()
         hint.alpha = 1
         UIView.animate(withDuration: 0.4, delay: 1.5, options: []) { self.hint.alpha = 0 }
     }
@@ -340,6 +342,8 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         "--freetype-shadow-distance=0.05",
         "--freetype-background-opacity=0",
         "--sub-margin=12",
+        "--no-snapshot-preview",
+        "--no-osd",
         "--subsdec-align=0",
         "--no-sub-autodetect-file",
         "--avcodec-hw=any",
@@ -391,6 +395,9 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
 
         videoView.frame = view.bounds
         videoView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        // VLC zet op zijn eigen beeld een tik-herkenner; die ving de tik af, zodat de bediening niet meer verscheen.
+        // Het beeld zelf hoeft geen tikken te krijgen: alles gaat naar het hele scherm (view)
+        videoView.isUserInteractionEnabled = false
         view.addSubview(videoView)
 
         controls.frame = view.bounds
@@ -507,6 +514,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
             controls.addSubview(v)
         }
         spinner.translatesAutoresizingMaskIntoConstraints = false
+        spinner.isUserInteractionEnabled = false
         view.addSubview(spinner)
 
         for (b, text, light) in [(introButton, "Intro overslaan", false), (nextButton, "Volgende aflevering", true)] {
@@ -663,6 +671,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private func setCropGeometry(_ g: String?) {
         guard g != appliedGeometry else { return }
         appliedGeometry = g
+        if everPlayed { refreshSubs() } // ondertitel op de nieuwe plek tekenen
         guard let g = g, let p = strdup(g) else { player.videoCropGeometry = nil; return }
         player.videoCropGeometry = p   // libvlc kopieert de tekst
         free(p)
@@ -670,7 +679,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
 
     private func resetCrop() {
         crop = (0, 0, 0, 0); cropped = false; lastBars = nil; lastSource = .zero
-        barChecksStarted = false
+        barChecksStarted = false; cropChanges = 0
         cropRect = Self.unitRect
         appliedGeometry = ""           // forceer echt wissen in VLC
         setCropGeometry(nil)
@@ -721,14 +730,9 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         let whole = cw < 16 || ch < 16 || (cx == 0 && cy == 0 && cw >= iw - 1 && ch >= ih - 1)
         setCropGeometry(whole ? nil : "\(cw)x\(ch)+\(cx)+\(cy)")
         cropRect = whole ? Self.unitRect : CGRect(x: CGFloat(cx) / W, y: CGFloat(cy) / H, width: CGFloat(cw) / W, height: CGFloat(ch) / H)
-        // 4. view: passend binnen het scherm, nooit groter (ondertitels blijven zo altijd zichtbaar)
-        let pw = CGFloat(whole ? iw : cw) * src.sar, ph = CGFloat(whole ? ih : ch)
-        let s = min(b.width / pw, b.height / ph)
-        var w = (pw * s).rounded(), h = (ph * s).rounded()
-        let tol: CGFloat = fill ? 5 : 3
-        if b.width - w < tol { w = b.width }
-        if b.height - h < tol { h = b.height }
-        let f = CGRect(x: ((b.width - w) / 2).rounded(), y: ((b.height - h) / 2).rounded(), width: w, height: h)
+        // 4. view: altijd het hele scherm; VLC zet het (bijgesneden) beeld er zelf passend in. Een kleiner beeldvak liet
+        //    VLC de ondertitel na het bijsnijden midden in beeld zetten (gezien in de simulator), bij het hele scherm niet.
+        let f = b
         guard videoView.frame != f else { return }
         videoView.frame = f
         player.videoAspectRatio = nil
@@ -737,7 +741,10 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
 
     // Bijsnijden springt in VLC; kort uit- en infaden verbergt dat
     private func refreshVideo(fade: Bool) {
-        guard fade, everPlayed, videoView.window != nil else { fitVideo(); return }
+        guard fade, everPlayed, videoView.window != nil else {
+            fitVideo()
+            return
+        }
         UIView.animate(withDuration: 0.12, animations: { self.videoView.alpha = 0 }) { _ in
             self.fitVideo()
             UIView.animate(withDuration: 0.2, delay: 0.08, options: []) { self.videoView.alpha = 1 }
@@ -769,7 +776,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private func scheduleBarChecks() {
         barGen += 1
         let gen = barGen
-        streak = 0; cropChanges = 0; lastBars = nil
+        streak = 0; lastBars = nil
         barChecksStarted = false
         DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
             guard let self = self, self.barGen == gen, !self.barChecksStarted, !self.finished else { return }
@@ -808,13 +815,15 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         }
     }
 
+    static var debugLog: ((String) -> Void)? // alleen voor de zelftest
     private func detectBars(retry: Int = 2, confirm: Bool = false) {
+        Self.debugLog?("detect: busy=\(snapBusy) playing=\(player.isPlaying) state=\(player.state.rawValue) seek=\(seekTarget != nil) vout=\(player.hasVideoOut)")
         guard !finished, !casting, !snapBusy else { return }
         let gen = barGen
         // Zonder videobeeld (alleen geluid, of midden in een kwaliteitswissel) gooit VLCKit bij saveVideoSnapshot een
         // ObjC-uitzondering die Swift niet kan opvangen: dan niet fotograferen
-        guard player.isPlaying, player.hasVideoOut, player.videoSize != .zero else { retryBars(gen, retry); return }
-        let file = NSTemporaryDirectory() + "tv-snap-\(UUID().uuidString).png"
+        guard player.isPlaying, player.state == .playing, seekTarget == nil, player.hasVideoOut, player.videoSize != .zero else { retryBars(gen, retry); return }
+        let file = NSTemporaryDirectory() + "tv-snap-\(snapName).png"
         let shot = cropRect, src = sourceInfo()
         snapBusy = true
         player.saveVideoSnapshot(at: file, withWidth: 320, andHeight: 0)
@@ -822,7 +831,9 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
             defer { try? FileManager.default.removeItem(atPath: file) }
             self?.snapBusy = false
             guard let self = self, !self.finished, self.barGen == gen else { return }
-            guard let img = UIImage(contentsOfFile: file)?.cgImage, let raw = Self.blackBars(in: img) else {
+            let img0 = UIImage(contentsOfFile: file)?.cgImage
+            Self.debugLog?("snap: img=\(img0.map { "\($0.width)x\($0.height)" } ?? "geen") raw=\(img0.flatMap { Self.blackBars(in: $0) }.map { "\($0)" } ?? "nil")")
+            guard let img = img0, let raw = Self.blackBars(in: img) else {
                 self.streak = 0
                 self.retryBars(gen, retry)
                 return
@@ -868,13 +879,22 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         cropped = t > 0 || l > 0
         cropChanges += 1
         streak = 0; lastBars = nil
-        refreshVideo(fade: true)
-        // Een ondertitel die op dat moment in beeld staat blijft anders op de oude plek hangen: even opnieuw tonen
-        let idx = player.currentVideoSubTitleIndex
-        if idx >= 0 {
-            player.currentVideoSubTitleIndex = -1
+        refreshVideo(fade: true) // ververst daarna ook de ondertitel (refreshSubs)
+    }
+    // Ander beeldvlak (balk weggeknipt, vullen aan/uit): een ondertitel die op dat moment in beeld staat bleef op de oude
+    // plek hangen. Pas NA de nieuwe uitsnede even uit en weer aan, dan tekent VLC hem op de nieuwe plek.
+    private var subsGen = 0
+    private let snapName = UUID().uuidString
+    private func refreshSubs() {
+        subsGen += 1
+        let gen = subsGen
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self = self, !self.finished, self.subsGen == gen else { return }
+            let idx = self.player.currentVideoSubTitleIndex
+            guard idx >= 0 else { return }
+            self.player.currentVideoSubTitleIndex = -1
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-                guard let self = self, !self.finished, self.player.currentVideoSubTitleIndex == -1 else { return }
+                guard let self = self, !self.finished, self.subsGen == gen, self.player.currentVideoSubTitleIndex == -1 else { return }
                 self.player.currentVideoSubTitleIndex = idx
             }
         }
@@ -913,21 +933,20 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         if right > 0 && right < w / 3 && colMax(w - 1 - right) < 40 { return nil }
         let side = min(left, right)
         // Marge van 2 meetrijen: na het knippen blijft een smal zwart randje over, waaraan te zien is of het beeld weer doorloopt
-        let tb = max(0, CGFloat(top) - 2) / CGFloat(h), lr = max(0, CGFloat(side) - 2) / CGFloat(w)
+        let tb = max(0, CGFloat(top) - 3) / CGFloat(h), lr = max(0, CGFloat(side) - 3) / CGFloat(w)
         // [boven/onder, links/rechts (met marge), diepte zwart bovenaan, diepte zwart zijkant]
         return [tb, lr, CGFloat(top) / CGFloat(h), CGFloat(side) / CGFloat(w)]
     }
 
-    private static let fillKey = "tvVideoFill"
-    private var fill = UserDefaults.standard.bool(forKey: VLCPlayerViewController.fillKey)
+    private var fill = false // altijd openen met het hele beeld; vullen alleen voor deze keer (knijpen/dubbeltik)
     private let hint = UILabel()
 
     private func setFill(_ on: Bool) {
         guard on != fill else { return }
         fill = on
-        UserDefaults.standard.set(on, forKey: Self.fillKey)
         refreshVideo(fade: true)
         hint.text = on ? "  Beeld vullen  " : "  Heel beeld  "
+        hint.layer.removeAllAnimations()
         hint.alpha = 1
         UIView.animate(withDuration: 0.4, delay: 1.0, options: []) { self.hint.alpha = 0 }
     }
@@ -1006,7 +1025,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     // dezelfde plek: beeld en geluid beginnen dan samen. Live: na een pauze gewoon weer live (verse verbinding).
     private var pausedAt: Date?
     private func pausePlayback() {
-        player.pause(); setPlayIcon(playing: false); pausedAt = Date()
+        player.pause(); setPlayIcon(playing: false); pausedAt = Date(); spinner.stopAnimating()
         if !live && everPlayed { onProgress?(seconds, length) }
     }
     private func resumePlayback() {
@@ -1352,12 +1371,14 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         let current = player.currentVideoSubTitleIndex
         var actions: [UIMenuElement] = [UIAction(title: "Uit", state: current < 0 ? .on : .off) { [weak self] _ in
             UserDefaults.standard.set("off", forKey: Self.prefKey)
+            self?.subsGen += 1
             self?.player.currentVideoSubTitleIndex = -1
             self?.buildSubtitleMenu(choices)
         }]
         for c in choices {
             actions.append(UIAction(title: c.name, state: current == c.index ? .on : .off) { [weak self] _ in
                 UserDefaults.standard.set(c.lang, forKey: Self.prefKey)
+                self?.subsGen += 1
                 if c.index == -2 { self?.loadExternal(c.lang) } else { self?.player.currentVideoSubTitleIndex = c.index }
                 self?.buildSubtitleMenu(choices)
             })
@@ -1491,3 +1512,87 @@ final class ScrubThumbs: NSObject, VLCMediaThumbnailerDelegate {
 
 // Tijden (in seconden) van recap, intro en begin aftiteling; post = er komt nog een scène na de aftiteling
 struct Segments { let recap: (Double, Double)?; let intro: (Double, Double)?; let credits: Double?; let post: Bool }
+
+// ================= ZELFTEST (alleen testversie, alleen met TV_SELFTEST=1 in de simulator) =================
+enum SelfTest {
+    static let base = "https://raw.githubusercontent.com/Henri123455/tv-app/speler-test/selftest/"
+    static var fails = 0
+    static func log(_ s: String) { print("SELFTEST " + s); fflush(stdout); step("LOG " + s) }
+    static func check(_ name: String, _ ok: Bool, _ detail: String = "") {
+        if !ok { fails += 1 }
+        log("CHECK \(ok ? "OK  " : "FAIL") \(name)\(detail.isEmpty ? "" : " - " + detail)")
+    }
+    static let dir = ProcessInfo.processInfo.environment["TV_DIR"] ?? NSTemporaryDirectory()
+    static func step(_ s: String) {
+        print("STEP:" + s); fflush(stdout)
+        let f = dir + "/steps.txt"
+        if let h = FileHandle(forWritingAtPath: f) { h.seekToEndOfFile(); h.write((s + "\n").data(using: .utf8)!); h.closeFile() } else { try? (s + "\n").write(toFile: f, atomically: false, encoding: .utf8) }
+    }
+    static func startIfWanted(from vcHost: @escaping () -> UIViewController?) {
+        guard ProcessInfo.processInfo.environment["TV_SELFTEST"] == "1" else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+            guard let host = vcHost() else { log("geen hoofdscherm"); step("DONE"); return }
+            VLCPlayerViewController.debugLog = { log("APP " + $0) }
+            let vc = VLCPlayerViewController(url: URL(string: base + "bar.mp4")!, title: "Balktest", start: 0, live: false)
+            vc.setExternal(["nl": URL(string: base + "bar.nl.srt")!])
+            VLCPlayerViewController.current = vc
+            vc.modalPresentationStyle = .fullScreen
+            host.present(vc, animated: true)
+            vc.selfTestRun()
+        }
+    }
+}
+
+extension VLCPlayerViewController {
+    private func after(_ t: Double, _ f: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + t, execute: f) }
+    private func state(_ s: String) {
+        SelfTest.log("\(s): gen=\(barGen) streak=\(streak) last=\(lastBars ?? []) changes=\(cropChanges) speelt=\(player.isPlaying) size=\(player.videoSize) tijd=\(String(format: "%.1f", rawSeconds)) cropped=\(cropped) crop=\(crop) geo=\(appliedGeometry ?? "-") fill=\(fill) view=\(videoView.frame) scherm=\(view.bounds) sub=\(player.currentVideoSubTitleIndex)")
+    }
+    private func snap(_ i: Int) {
+        let f = SelfTest.dir + "/shots/snap-\(i).png"
+        player.saveVideoSnapshot(at: f, withWidth: 320, andHeight: 0)
+        after(1.5) { [self] in
+            let img = UIImage(contentsOfFile: f)?.cgImage
+            let sz = img.map { "\($0.width)x\($0.height)" } ?? "nil"
+            let bars = img.flatMap { Self.blackBars(in: $0) } ?? []
+            SelfTest.log("snapshot \(i): bestaat=\(FileManager.default.fileExists(atPath: f)) img=\(sz) balken=\(bars)")
+        }
+    }
+    func selfTestRun() {
+        let T = SelfTest.self
+        // Filmpje: 0-30 s zwarte balken boven/onder (70 px van 540), daarna volledig beeld. Ondertitel elke 3 s.
+        after(4) { [self] in
+            state("start"); T.step("SHOT 01-start-met-balk")
+            T.check("opent met heel beeld (niet vullen)", !fill)
+            let hit = view.hitTest(CGPoint(x: view.bounds.midX, y: view.bounds.midY * 0.6), with: nil)
+            T.check("tik op beeld komt bij de speler (bediening)", hit != nil && !(hit!.isDescendant(of: videoView)), "\(type(of: hit as Any))")
+            if controls.alpha > 0.5 { toggleControls() } // eerst verbergen (bij het starten staat de bediening open)
+        }
+        after(4.6) { [self] in toggleControls() }
+        after(5.4) { [self] in T.check("bediening zichtbaar na tik", controls.alpha > 0.9, "alpha=\(controls.alpha)"); T.step("SHOT 01b-bediening") }
+        for (i, t) in [8.0, 14, 20].enumerated() { after(t) { [self] in state("meting \(i)"); snap(i) } }
+        after(22) { [self] in
+            state("na meten")
+            T.check("balk weggesneden", cropped && crop.top > 0.08, "crop=\(crop)")
+            T.check("ondertitel aan", player.currentVideoSubTitleIndex >= 0, "\(player.currentVideoSubTitleIndex)")
+            T.step("SHOT 02-balk-weg")
+            setFill(true)
+        }
+        after(25) { [self] in state("vol scherm"); T.step("SHOT 03-vol-scherm"); setFill(false) }
+        after(28) { [self] in state("terug"); T.step("SHOT 04-terug-passend") }
+        after(45) { [self] in state("film zonder balk 1"); T.step("SHOT 05-balk-voorbij-nog-oud") }
+        for t in [60.0, 70, 80, 90] { after(t) { [self] in state("wacht") } }
+        after(98) { [self] in
+            state("na balk weg")
+            T.check("balk weer weg: hele beeld terug", !cropped || crop.top < 0.02, "crop=\(crop)")
+            T.check("ondertitel nog aan", player.currentVideoSubTitleIndex >= 0)
+            T.step("SHOT 06-hele-beeld-terug")
+            setFill(true)
+        }
+        after(101) { [self] in state("vol scherm 2"); T.step("SHOT 07-vol-scherm-2"); setFill(false) }
+        after(104) { [self] in
+            state("einde"); T.step("SHOT 08-einde")
+            T.log("KLAAR: \(T.fails) fout(en)"); T.step("DONE")
+        }
+    }
+}
