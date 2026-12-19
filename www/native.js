@@ -81,7 +81,7 @@ async function withVLC(o) {
     // Andere ondertitelgrootte gekozen: dezelfde film op dezelfde plek opnieuw openen
     reload: pos => withVLC({ ...o, start: o.live ? 0 : pos }) };
   try { setTimeout(hideCover, 900); await VLC.play({ url: o.url, title: o.title || '', start: o.start || 0, live: !!o.live, series: !!o.series, nextTitle: o.nextTitle || '', castFirst: !!o.castFirst, run: o.run || 0, duration: Number(o.duration) || 0 }); }
-  catch { cur = null; connMark(false); fail('Afspelen lukt niet'); }
+  catch { cur = null; connMark(false); window.TVBackend.release(o.url, 'now'); fail('Afspelen lukt niet'); }
 }
 async function withApple(o) {
   connMark(true);
@@ -147,6 +147,7 @@ playLive = function (item, ctx) {
     startLive(i, url, false);
   };
   let restarted = false; // "afgelopen" bij live = stream viel weg: één keer opnieuw verbinden
+  let switches = 0;      // hooguit 2 keer naar het andere account (nooit eindeloos heen en weer)
   const startLive = (i, url, otherAcc) => {
     const t0 = Date.now();
     const o = {
@@ -169,13 +170,7 @@ playLive = function (item, ctx) {
       },
       exit: async (pos, dur, user) => {
         // Liep hij al en viel hij weg? Kijkt iemand anders nu op dit account, dan meteen verder op het andere
-        if (!user && pos >= 0.5 && run === playRun) {
-          const r = await window.TVBackend.moved(url, `live/${item.id}.ts`, false);
-          if (run !== playRun) return;
-          if (r === 'full' || r === 'brake') { fail(movedMsg(r)); return; }
-          if (r) { toast('Verder op je andere account'); return startLive(i, r, true); }
-          return;
-        }
+        if (!user && pos >= 0.5 && run === playRun) return dropped();
         if (user || pos >= 0.5 || Date.now() - t0 >= 40000 || run !== playRun) { window.TVBackend.release(url, false); return; }
         // Was dit account vol (iemand anders keek)? Dan eerst dezelfde zender via het andere account
         if (otherAcc) window.TVBackend.release(url, false);
@@ -188,17 +183,21 @@ playLive = function (item, ctx) {
       ended: async pos => {
         if (pos != null && pos < 0.5) return o.exit(0, 0, false); // nooit beeld gehad: zoals een kapotte bron
         if (run !== playRun) { window.TVBackend.release(url, false); return; }
+        return dropped();
+      },
+    };
+    // Stream viel weg (VLC: afgelopen of fout na beeld): ander account als iemand anders hier ging kijken, anders één keer opnieuw
+    const dropped = async () => {
         const r = await window.TVBackend.moved(url, `live/${item.id}.ts`, false); // geeft het scherm ook vrij
         if (run !== playRun) { if (r && r !== 'full' && r !== 'brake') window.TVBackend.release(r, 'now'); return; }
         if (r === 'full' || r === 'brake') { fail(movedMsg(r)); return; }
-        if (r) { toast('Verder op je andere account'); return startLive(i, r, true); }
+        if (r) { if (++switches > 2) { window.TVBackend.release(r, 'now'); fail('De zender viel steeds weg'); return; } toast('Verder op je andere account'); return startLive(i, r, true); }
         if (restarted) { fail('De zender viel weg'); return; }
         restarted = true; showCover(); toast('Zender viel weg, opnieuw verbinden');
         const next = await src('live', item.id, 'ts');
         if (run !== playRun) { if (next) window.TVBackend.release(next, 'now'); return; }
         if (!next) { fail(busyMsg()); return; }
         startLive(i, next, otherAcc);
-      },
     };
     play(o, true); // Zenders altijd in VLC: Apple's speler haperde of gaf alleen het QuickTime-teken bij deze streams
   };
@@ -296,7 +295,7 @@ playVod = function (o) {
             if (alt) sources.splice(i + 1, 0, { ...s, url: alt, otherAcc: true, forced: true });
             tryIdx(i + 1);
           });
-          return tryIdx(i + 1);
+          window.TVBackend.release(picked, true); return tryIdx(i + 1);
         }
         window.TVBackend.release(picked, true);
         if (o.hist && pos > 5) saveHist({ ...o.hist, pos, dur: dur || o.duration || 0 });
@@ -312,9 +311,9 @@ playVod = function (o) {
       // (ander account / plek bewaren), en zeker niet de volgende aflevering starten.
       ended: (pos, dur) => {
         const D = dur || lastDur || o.duration || 0;
-        const atEnd = pos == null || (D > 0 ? pos >= D - Math.max(60, D * 0.03) || (o.next && pos >= D - 430) : pos >= 1200);
+        const atEnd = pos == null || (D > 0 ? pos >= D - Math.max(120, D * 0.03) || (o.next && pos >= D - 430) : pos >= 1200);
         if (!atEnd) return exit(pos, dur || lastDur, false);
-        window.TVBackend.release(picked, true); if (o.hist) { const d = lastDur || D || 1; saveHist({ ...o.hist, pos: d, dur: d }); } if (o.next) setTimeout(o.next, 600);
+        window.TVBackend.release(picked, true); if (o.hist) { const d = lastDur || D || 1; saveHist({ ...o.hist, pos: d, dur: d }); } if (o.next && D > 0) { const r0 = playRun; setTimeout(() => { if (playRun === r0) o.next(); }, 600); }
       },
     }, true);
   };
@@ -322,10 +321,13 @@ playVod = function (o) {
 };
 
 // Terugkijken: rechtstreeks het programma van die dag bij de aanbieder
+let archRun = 0;
 playArchive = async function (ch, p, dayLabel) {
   const at = p.at.replace(' ', ':').replace(/:(\d\d)$/, '-$1');
   const dur = Math.max(1, Math.ceil((p.e - p.s) / 60)) + 2;
+  showCover(); const my = ++archRun; // zwart scherm meteen; twee keer tikken = één speler
   const url = await window.TVBackend.pick(`timeshift/${dur}/${at}/${ch.id}.m3u8`, true);
+  if (my !== archRun) { if (url) window.TVBackend.release(url, 'now'); return; }
   // Alles bezet of noodrem aan: melden, geen speler (anders werd het "archive/undefined.undefined")
   if (!url) { fail(busyMsg()); return; }
   playVod({ kind: 'archive', url, start: 0, duration: 0, title: p.t, sub: `${tidyName(ch.n)} · ${dayLabel} ${hhmm(p.s)}`, favKey: null, hist: null });

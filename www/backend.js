@@ -56,10 +56,11 @@ const weakInfo = (key, v) => /^vi:/.test(key) && (!v || !v.info || Array.isArray
 async function freshSeries(k, id, pr) {
   const old = await pr, e = cache.get(k);
   if (!old || !e || Date.now() - e.t < 3 * 3600e3 || braked()) return old;
-  const fresh = api({ action: 'get_series_info', series_id: id, _bg: 'now', _tag: k + ':vers' }).then(v => {
+  // Al een verse vraag onderweg (zelfde serie tegelijk geopend)? Die delen
+  const fresh = e.freshP || (e.freshP = api({ action: 'get_series_info', series_id: id, _bg: 'now', _tag: k + ':vers' }).then(v => {
     if (v && v.episodes) { cache.set(k, { t: Date.now(), p: Promise.resolve(v) }); idb.set((cfg ? cfg.username : '') + '|' + k, { t: Date.now(), v }); }
     return v;
-  });
+  }).finally(() => { e.freshP = null; }));
   const v = await Promise.race([fresh.catch(() => null), new Promise(r => setTimeout(() => r(null), 5000))]);
   return v && v.episodes ? v : old;
 }
@@ -117,7 +118,7 @@ async function api(params) {
       if (dead) { noteHealth(false); noteReject('geen antwoord'); }
       // Noodrem aan of duidelijk geweigerd: meteen stoppen, niet nog eens proberen (dat maakt een blokkade alleen erger).
       // Wat jij aantikt: geen antwoord = niet nog eens proberen (anders sta je een minuut naar een laadscherm te kijken)
-      if (attempt >= 1 || braked() || (e?.status && e.status < 500) || e?.status === 509 || e?.status === 512 || (params._bg === 'now' && dead)) throw e;
+      if (attempt >= 1 || braked() || (e?.status && e.status < 500) || e?.status === 509 || e?.status === 512 || params._bg === 'now') throw e;
       await new Promise(r => setTimeout(r, 3000));
     }
   }
@@ -149,7 +150,7 @@ const chanKey = s => { const k = channelName(s).toUpperCase().replace(/[^A-Z0-9+
 // Taallabel uit de titel: "[NL] Wonder (2017)" → NL, "[NL : NETFLIX ] …" → NL
 const langTag = s => (String(s || '').match(/^\s*\[\s*([A-Z]{2,4})\b/) || [])[1] || '';
 // Zelfde film/serie in een andere versie (punt erachter, HQ, ander taallabel) → zelfde sleutel
-const titleKey = n => fold(n).replace(/\[[^\]]*\]/g, '').replace(/\b(hq|qhd|4k|uhd|fhd|nl gesproken|dubbed|cam versie|hdcam|cam|telesync|hdts)\b/g, '').replace(/\b(480|576|720|1080|2160)p\b/g, '').replace(/[^a-z0-9]+/g, ' ').trim().replace(/\b((19|20)\d\d) (de|en|fr|nl|es|it|tr|pl|pt|ger|eng)$/, '$1');
+const titleKey = n => fold(n).replace(/\[[^\]]*\]/g, '').replace(/\b(hq|qhd|4k|uhd|fhd|nl gesproken|dubbed|cam versie|hdcam|cam|telesync|hdts)\b/g, '').replace(/\b(480|576|720|1080|2160)p\b/g, '').replace(/[^a-z0-9]+/g, ' ').trim().replace(/\b((19|20)\d\d) (de|en|fr|nl|be|vl|es|it|tr|pl|pt|ger|eng)$/, '$1');
 
 async function categories(type) {
   const action = { live: 'get_live_categories', vod: 'get_vod_categories', series: 'get_series_categories' }[type];
@@ -264,18 +265,57 @@ function bestVersion(versions, nlSet) {
   return versions.reduce((a, b) => versionScore(b, nlSet) > versionScore(a, nlSet) ? b : a);
 }
 // Losse sleutel: zonder jaartal, (SUB) en spaties, zodat "Batmanvs Two Face" en "Batman vs. Two-Face (2017)" bij elkaar horen
-const looseKey = k => k.replace(/\b(19|20)\d\d\b/g, '').replace(/\b(sub|subs|subbed)\b/g, '').replace(/ /g, '');
+// Series ook zonder lidwoord vooraan en zonder landje achteraan ("Het Jachtseizoen (2016) BE" = "Jachtseizoen (2016)")
+const looseKey = (k, series) => {
+  let l = k.replace(/\b(19|20)\d\d\b/g, '').replace(/\b(sub|subs|subbed)\b/g, '').replace(/\s+/g, ' ').trim();
+  if (series) l = l.replace(/ (be|nl|vl)$/, '').replace(/^(de|het|the) (?=\S)/, '');
+  return l.replace(/ /g, '');
+};
 const yearOfKey = k => (k.match(/\b(19|20)\d\d\b/) || [])[0] || '';
-// Titels zonder jaartal bij de versie mét jaartal voegen, maar alleen als er precies één jaartal is (remakes blijven apart)
+// Titels zonder jaartal bij de versie mét jaartal voegen, maar alleen als er precies één jaartal is (remakes blijven apart).
+// Series: het jaartal is bij de aanbieder vaak het nieuwste seizoen ("De Rijdende Rechter (2024)" en "(2026)", "Penoza (2010)"
+// en "(2010-2017)"): jaartallen die hooguit 3 jaar schelen zijn dezelfde serie. Verder uit elkaar = remake/reboot, apart
+// ("Medisch Centrum West (1988)" en "(2024)", "Doctor Who (1963)" en "(2005)"). Zonder jaartal in de naam telt het jaar van de aanbieder.
+// Bij gelijke versies de mooiste naam: met lidwoord, zonder landje erachter ("De Schiphol Diamantroof" i.p.v. "Schiphol Diamantroof")
+const nicerFirst = v => v.slice().sort((a, b) => nameNice(b.n) - nameNice(a.n));
+const nameNice = n => (/^(de|het|the|een) /i.test(n || '') ? 1 : 0) - (/ (BE|NL)(\s*\(\d{4}\))?\s*$/.test(n || '') ? 1 : 0);
+const itemsOfGroup = v => Array.isArray(v) ? v : v?.v || [];
 function looseMerge(g, merge) {
   const buckets = new Map();
-  for (const [k, v] of g) { const l = looseKey(k); if (!l) continue; if (!buckets.has(l)) buckets.set(l, []); buckets.get(l).push([k, v]); }
-  for (const list of buckets.values()) {
+  for (const [k, v] of g) {
+    const series = itemsOfGroup(v).some(x => x && 'p' in x); // alleen series hebben een beschrijving (p) in de lijst
+    const l = looseKey(k, series); if (!l) continue;
+    const b = (series ? 's:' : 'v:') + l;
+    if (!buckets.has(b)) buckets.set(b, []); buckets.get(b).push([k, v]);
+  }
+  for (const [b, list] of buckets) {
     if (list.length < 2) continue;
-    const years = new Set(list.map(([k]) => yearOfKey(k)).filter(Boolean));
-    if (years.size > 1) continue;
-    const [k0, v0] = list.find(([k]) => yearOfKey(k)) || list[0];
-    for (const [k, v] of list) if (k !== k0) { merge(v0, v); g.delete(k); }
+    if (b[0] === 'v') {
+      const years = new Set(list.map(([k]) => yearOfKey(k)).filter(Boolean));
+      if (years.size > 1) continue;
+      const [k0, v0] = list.find(([k]) => yearOfKey(k)) || list[0];
+      for (const [k, v] of list) if (k !== k0) { merge(v0, v); g.delete(k); }
+      continue;
+    }
+    // Eerst de namen mét jaartal in groepjes; namen zonder jaartal bij het groepje met het dichtstbijzijnde jaar van de aanbieder
+    const provY = v => Math.min(...itemsOfGroup(v).map(x => Number(String(x.y || '').slice(0, 4)) || 9999));
+    const clusters = [];
+    for (const [e, y] of list.filter(([k]) => yearOfKey(k)).map(e => [e, Number(yearOfKey(e[0]))]).sort((a, c) => a[1] - c[1])) {
+      const last = clusters[clusters.length - 1];
+      if (last && y - last.y <= 3) { last.push(e); last.y = y; } else { const c = [e]; c.y = y; c.y0 = y; clusters.push(c); }
+    }
+    for (const e of list.filter(([k]) => !yearOfKey(k))) {
+      const y = provY(e[1]);
+      if (!clusters.length) { const c = [e]; c.y = c.y0 = y; clusters.push(c); continue; }
+      const best = clusters.length === 1 || y === 9999 ? (clusters.length === 1 ? clusters[0] : null)
+        : clusters.reduce((a, c) => Math.min(Math.abs(y - c.y0), Math.abs(y - c.y)) < Math.min(Math.abs(y - a.y0), Math.abs(y - a.y)) ? c : a);
+      if (best) best.push(e); else clusters.push([e]);
+    }
+    for (const c of clusters) {
+      if (c.length < 2) continue;
+      const [k0, v0] = c.find(([k]) => yearOfKey(k)) || c[0];
+      for (const [k, v] of c) if (k !== k0) { merge(v0, v); g.delete(k); }
+    }
   }
 }
 function dedupe(items, nlSet) {
@@ -707,11 +747,14 @@ const fold = s => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ
 // Zoekvorm (zoekterm én titels): accenten weg, æ→ae, œ→oe, ß→ss, ø→o, & → and (en "en" = "and"), leestekens → spatie.
 // Zo vindt "spider man" en "spiderman" ook "Spider-Man", "mission impossible" "Mission: Impossible", "aeon flux" "Æon Flux".
 const LIG = { 'æ': 'ae', 'œ': 'oe', 'ß': 'ss', 'ø': 'o', 'đ': 'd', 'ð': 'd', 'þ': 'th', 'ł': 'l', 'ı': 'i' };
+const ROMAN = { ii: 2, iii: 3, iv: 4, vi: 6, vii: 7, viii: 8 };
 const snorm = s => {
   let t = String(s || '').toLowerCase();
   t = /[^\x00-\x7f]/.test(t) ? t.normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[æœßøđðþłı]/g, c => LIG[c]).replace(/&/g, ' and ').replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ')
     : (t.indexOf('&') < 0 ? t : t.replace(/&/g, ' and ')).replace(/[^a-z0-9]+/g, ' ');
   t = t.trim();
+  // Romeinse cijfers achter een woord als cijfer: "frozen ii" = "frozen 2", "rocky iv" = "rocky 4"
+  if (t.indexOf(' i') >= 0 || t.indexOf(' v') >= 0) t = t.replace(/ (ii|iii|iv|vi|vii|viii)(?= |$)/g, (m, r) => ' ' + ROMAN[r]);
   return t.indexOf('en') < 0 ? t : t.replace(/\ben\b/g, 'and');
 };
 const YEAR_ONLY = /^ (19|20)\d\d$/;
@@ -730,7 +773,8 @@ function matchFolded(n, needle) {
     if (c.includes(nc)) return 40;
   }
   const words = needle.split(' ');
-  return words.length > 1 && words.every(w => n.includes(w)) ? 30 : 0;
+  // Losse letters alleen als heel woord ("m a s h" niet in elke titel met een m, a, s en h)
+  return words.length > 1 && words.every(w => w.length > 1 ? n.includes(w) : (' ' + n + ' ').includes(' ' + w + ' ')) ? 30 : 0;
 }
 
 // ---- Tikfouten: "zigo sprot" vindt toch "Ziggo Sport" ----
@@ -802,8 +846,9 @@ function scanIndex(idx, needle) {
     const words = needle.split(' ');
     if (words.length > 1) {
       const longest = words.reduce((a, b) => b.length > a.length ? b : a), extra = new Set();
-      for (let p = big.indexOf(longest); p >= 0; p = big.indexOf(longest, p + 1)) extra.add(idxAt(starts, p));
-      for (const i of extra) if (!cand.has(i) && words.every(w => idx.names[i].includes(w))) cand.add(i);
+      // Alleen losse letters ("m a s h"): alleen waar die letter een heel woord is
+      for (const pat of longest.length > 1 ? [longest] : [' ' + longest + ' ', '\n' + longest + ' ']) for (let p = big.indexOf(pat); p >= 0; p = big.indexOf(pat, p + 1)) extra.add(idxAt(starts, p + (pat[0] === '\n' ? 1 : 0)));
+      for (const i of extra) if (!cand.has(i) && matchFolded(idx.names[i], needle)) cand.add(i);
     }
   }
   const out = [];
@@ -819,10 +864,13 @@ async function fuzzyHits(idx, needle) {
   // Woorden per lengte (eenmalig per index): alleen woorden van ongeveer dezelfde lengte gaan langs de tikfoutentest
   const byLen = idx.byLen ||= idx.words.reduce((m, w) => { const l = m.get(w.length); if (l) l.push(w); else m.set(w.length, [w]); return m; }, new Map());
   for (const t of parts) {
-    const d = maxTypos(t.length), set = new Set(), add = w => { for (const i of idx.tok.get(w)) set.add(i); };
+    // Getallen nooit met tikfouten ("1917" is niet "1997")
+    const d = /\d/.test(t) ? 0 : maxTypos(t.length), set = new Set(), add = w => { for (const i of idx.tok.get(w)) set.add(i); };
     for (const w of idx.words) {
       if (tick()) await pause();
       if (w.startsWith(t)) add(w);
+      // Deel van een aan elkaar geschreven woord ("roof" in "diamantroof")
+      else if (t.length >= 4 && !/\d/.test(t) && w.length > t.length && w.includes(t)) add(w);
       // Begin van een langer woord met één tikfout ("zigo" → "ziggosport")
       else if (d && w.length > t.length + 1 && t.length >= 4 && editDistance(t, w.slice(0, t.length), 1) <= 1) add(w);
     }
@@ -883,19 +931,28 @@ async function search(query, sort = 'match') {
   const needle = snorm(query);
   const out = { live: [], vod: [], series: [] };
   if (!needle) return out;
+  // Eerst overal precies zoeken; tikfouten alleen als er in totaal weinig gevonden is ("dune 2" vindt de films, dus geen
+  // "Danefæ" of "Duke" erbij) en niet bij losse letters ("wall e", "m a s h": dat vindt het precieze zoeken al)
+  const exact = {};
   for (const t of ['live', 'vod', 'series']) {
     const catById = new Map((await categories(t)).map(c => [c.id, c]));
     // (telefoon: searchList = de complete lijst pas als de index daarvan klaar is, tot dan de Nederlandse)
     const all = await (typeof searchList === 'function' ? searchList : list)(t);
     const idx = await searchIndex(t, all);
-    let found = scanIndex(idx, needle);
     // Films/series uit Arabische, Turkse, Indiase enz. categorieën niet (populaire titels staan ook in de NL/Engelse lijsten)
-    if (t !== 'live') found = found.filter(([i]) => !SEARCH_SKIP.has(catById.get(all[i].c)?.code));
-    // Weinig of niets gevonden? Dan ook met tikfouten zoeken (niet bij één teken: dan alleen precies die titel)
-    if (found.length < 8 && needle.length >= 2) {
+    const skip = t === 'live' ? () => false : i => SEARCH_SKIP.has(catById.get(all[i].c)?.code);
+    exact[t] = { catById, all, idx, skip, found: scanIndex(idx, needle).filter(([i]) => !skip(i)) };
+  }
+  const fuzzOk = needle.length >= 2 && !/(^| )\S( |$)/.test(needle) && exact.live.found.length + exact.vod.found.length + exact.series.found.length < 8;
+  for (const t of ['live', 'vod', 'series']) {
+    const { catById, all, idx, skip } = exact[t];
+    const found = exact[t].found;
+    // Weinig of niets gevonden? Dan ook met tikfouten zoeken (niet bij één teken: dan alleen precies die titel).
+    // Ook dan geen Turkse enz. titels
+    if (fuzzOk) {
       const have = new Set(found.map(([i]) => i));
       await idx.tokP;
-      for (const i of await fuzzyHits(idx, needle)) if (!have.has(i)) found.push([i, 25]);
+      for (const i of await fuzzyHits(idx, needle)) if (!have.has(i) && !skip(i)) found.push([i, 25]);
     }
     let hits;
     if (t === 'live') {
@@ -921,7 +978,7 @@ async function search(query, sort = 'match') {
         g.v.push(x); g.s = Math.max(g.s, s); groups.set(k, g);
       }
       looseMerge(groups, (into, from) => { into.v.push(...from.v); into.s = Math.max(into.s, from.s); });
-      hits = [...groups.values()].map(g => { const x = bestVersion(g.v, nlSet); return { ...x, nl: nlSet.has(x.c) ? 1 : 0, base: g.s }; });
+      hits = [...groups.values()].map(g => { const x = bestVersion(g.v.length > 1 ? nicerFirst(g.v) : g.v, nlSet); return { ...x, nl: nlSet.has(x.c) ? 1 : 0, base: g.s }; });
     }
     // Populariteit (duur om uit te rekenen) alleen voor alles als daarop gesorteerd wordt, anders alleen voor de 80 die je ziet
     const pop = sort === 'popular', vOf = x => { x.v = t === 'live' ? viewTrend(`live:${x.id}`) : popScore(t, x); };
@@ -1480,36 +1537,95 @@ loadLearned();
 // Soort per titel via JustWatch (welke films/series in Nederland docu, actie, kids... zijn, bij álle aanbieders),
 // gekoppeld aan de eigen lijst op naam (+ jaartal). Aangevuld met categorieën waarvan de naam het al zegt.
 // Nederland zonder soort = Nederlandstalig: "NL gesproken", NPO/NLZIET/VTM, en Nederlandse/Belgische producties.
-const JW_GENRES = { docu: ['doc'], kids: ['ani', 'fml'], actie: ['act'], komedie: ['cmy'], horror: ['hrr'], thriller: ['trl'], romantiek: ['rma'], misdaad: ['crm'], oorlog: ['war'], anime: ['ani'], sport: ['spt'], muziek: ['msc'] };
+const JW_GENRES = { docu: ['doc'], kids: ['ani', 'fml'], actie: ['act'], komedie: ['cmy'], horror: ['hrr'], thriller: ['trl'], drama: ['drm'], romantiek: ['rma'], misdaad: ['crm'], oorlog: ['war'], anime: ['ani'], sport: ['spt'], muziek: ['msc'] };
 const CAT_GENRES = {
-  docu: /DOCU|DOKU|DOCUMENT|BELGESEL|BIOPIC|DISCOVERY|HISTORY/, kids: /KIDS|KINDER|COCUK|ÇOCUK|CARTOON|DECA|ANIMATION|FAMIL/,
+  // "DISCOVERY +" is een streamingdienst (vooral reality), geen docu-categorie
+  docu: /DOCU|DOKU|DOCUMENT|BELGESEL|BIOPIC|DISCOVERY(?!\s*\+)|HISTORY/, kids: /KIDS|KINDER|COCUK|ÇOCUK|CARTOON|DECA|ANIMATION|FAMIL/,
   actie: /ACTION|AKTION|ABENTEUER|ADVENTURE/, komedie: /COMED|KOMEDIE|HUMOUR/, horror: /HORR/, thriller: /THRILLER|KRIMI|CRIME|GANGSTER/,
-  romantiek: /ROMAN|ROMATIK|WITHLOVE|HALLMARK/, anime: /ANIME|MANGA|JAPANIME/, sport: /SPORT|UFC|FIGHT|\bF1\b|PPV|ESPN/,
+  drama: /DRAMA/, romantiek: /ROMAN|ROMATIK|WITHLOVE|HALLMARK/, anime: /ANIME|MANGA|JAPANIME/, sport: /SPORT|UFC|FIGHT|\bF1\b|PPV|ESPN/,
   muziek: /CONCERT|MUSIC|SPECTACLE/, kerst: /KERST|X ?MAS|NOËL|NOEL|SINTERKLAAS/, oorlog: /KRIEG|WAR\b|RATNI/,
 };
 // Genre dat de aanbieder zelf bij een serie zet (voor nieuwe titels die JustWatch nog niet kent)
-const PROV_GENRES = { docu: /DOCU/i, kids: /ANIMA|FAMIL|KIDS|KINDER/i, actie: /ACTION|ACTIE|AVONTUUR|ADVENTURE/i, komedie: /COM[EÉ]D|KOMEDIE/i, horror: /HORROR/i, thriller: /THRILLER/i, misdaad: /CRIME|MISDAAD|MYSTER/i, romantiek: /ROMAN/i, oorlog: /\bWAR\b|OORLOG/i };
-const DOCU_PLOT = /documentaire|docuserie|docu-serie|getuigenissen|archiefbeelden|documentary|docuseries/i;
-const NL_SPOKEN = /NL GESPROKEN|\bNL DUB|VLAAMS|\bNL AUDIO/i, NL_SPOKEN_CAT = /GESPROKEN|NPO|VTM|STREAMZ|BELGIUM/i;
+const PROV_GENRES = { docu: /DOCU/i, kids: /ANIMA|FAMIL|KIDS|KINDER/i, actie: /ACTION|ACTIE|AVONTUUR|ADVENTURE/i, komedie: /COM[EÉ]D|KOMEDIE/i, horror: /HORROR/i, thriller: /THRILLER/i, drama: /DRAMA/i, misdaad: /CRIME|MISDAAD|MYSTER/i, romantiek: /ROMAN/i, oorlog: /\bWAR\b|OORLOG/i };
+// Docu volgens de beschrijving: hele woorden ("documentairefotograaf" in een fotowedstrijd telt niet)
+const DOCU_PLOT = /\b(documentaires?|\w+documentaire(?:s|serie|series|reeks|reeksen|film|films)?|documentaire-?(?:serie|series|reeks|reeksen|programma|maker|makers|maakster|film|films)|docu|docu-?(?:serie|series|reeks|reeksen|film)|getuigenissen|archiefbeelden|documentary|documentaries|docuseries|reportage-?(?:serie|series|reeks)|onderzoeksserie)\b/i;
+// Docu volgens de naam: NPO Doc, 2Doc, True Crime ...
+const DOCU_NAME = /^(npo ?\d? ?doc|2doc|vpro ?doc|human ?doc|bnnvara ?doc|kro-?ncrv ?doc|eo ?doc)\b|\btrue crime\b/i;
+// Reality of fictie, geen docu ("realitysterren" in een docu over OnlyFans mag wel; "In de Gloria" is een fictief reportagemagazine)
+const REALITY_PLOT = /\b(reality-?(?:reeks|serie|show|programma|soap)|docusoap|fictief|fictieve|komisch\w*|parodie|satire|satirisch\w*|datingprogramma|datingshow|spelprogramma|kookprogramma|talentenjacht|zoekt (een|de) (vrouw|man|partner|liefde)|strijd met elkaar|met elkaar de strijd|gaan de strijd aan)\b/i;
+// Kids zonder kinder-categorie (series): [KIDS] in de naam, NPO Zapp/Zappelin, Sinterklaas, of de beschrijving zegt het
+// (geen los "Kids": "New Kids Turbo"; geen losse "basisschool"/"middelbare school": "De Luizenmoeder", "Oogappels")
+const KIDS_NAME = /\[(KIDS|KINDEREN|KINDER|JUNIOR)\]|\bZAPP|\bZAPPELIN|SINTERKLAAS|\bBRUGKLAS/i;
+const KIDS_PLOT = /\b(allerkleinsten|kleuters?|peuters?|kinderserie|jeugdserie|tienerserie|kinderprogramma|jeugdprogramma|internaat|sinterklaas|pieten|brugklas(sers)?|eerste jaar van de middelbare school)\b/i;
+const NL_DUB = /NL GESPROKEN|\bNL DUB|\bNL AUDIO|DUTCH AUDIO/i;
+const NL_SPOKEN = /NL GESPROKEN|\bNL DUB|VLAAMS|\bNL AUDIO|DUTCH AUDIO/i, NL_SPOKEN_CAT = /GESPROKEN|NPO|VTM|STREAMZ|BELGIUM/i;
 // Omroep-categorieën (NPO, VTM...) zenden ook buitenlandse series uit: met een ander land in de titel telt het niet als Nederlands
 const NL_BROADCAST_CAT = /NPO|VTM|STREAMZ|BELGIUM/i, FOREIGN_TITLE = /\b(UK|USA|US|British|Australi\w*)\b/i;
+// Categorieën van Nederlandse makers (Videoland, NPO/NLZIET, VTM/Streamz)
+const DUTCH_CAT = /VIDEOLAND|NLZIET|NPO|VTM|STREAMZ/i;
 // Beschrijving die zegt dat het Nederlands/Vlaams is (voor nieuwe titels die JustWatch nog niet kent, bijv. een Videoland Original)
-const NL_PLOT = /\b(nederland\w*|vlaanderen|vlaams\w*|belgi(e|ë|sch|sche)(?![a-z])|videoland original|npo|nos|bnnvara|avrotros|kro-ncrv|kro|ncrv|vpro|ntr|omroep(en)?(?![a-z])|rtl ?(4|5|7|8|z|xl|nieuws)|sbs ?6|net ?5|vtm|vrt|streamz|amsterdam\w*|rotterdam\w*|utrecht\w*|den haag|haagse|brabant\w*|limburg\w*|friesland|groning\w*|antwerp\w*|brussel(se)?|gent)(?![a-z0-9])/i;
+const NL_PLOT = /\b(nederland\w*|vlaanderen|vlaams\w*|belgi(e|ë|sch|sche)(?![a-z])|videoland original|npo|nos|bnnvara|avrotros|kro-ncrv|kro|ncrv|vpro|ntr|omroep(en)?(?![a-z])|rtl ?(4|5|7|8|z|xl|nieuws)|sbs ?6|net ?5|vtm|vrt|streamz)(?![a-z0-9])/i;
+// Een Nederlandse plaats in de beschrijving zegt minder ("Amsterdam Narcos" is Brits): telt alleen bij Videoland/NPO/VTM
+const NL_PLACE = /\b(amsterdam\w*|rotterdam\w*|utrecht\w*|den haag|haagse|brabant\w*|limburg\w*|friesland|groning\w*|antwerp\w*|brussel(se)?|gent)(?![a-z0-9])/i;
+// Nederland/België in de naam ("True Crime Belgium: ...")
+const NL_IN_NAME = /\b(nederland|holland|belgi(e|ë|um)|vlaanderen|amsterdam|rotterdam|antwerpen)\b/i;
+// Beschrijving over iets buitenlands (Deense serie, Amerikaanse animatieserie...): zonder ander Nederlands bewijs niet Nederlands
+const FOREIGN_PLOT = /\b(amerika\w*|brits\w*|engeland|deens\w*|denemarken|kopenhagen|noors\w*|noorwegen|zweeds\w*|zweden|ijslands\w*|australi\w*|canade\w*|ierse|schotse|koreaans\w*|japans\w*|colombia\w*|mexica\w*|brazilia\w*|spaanse|italiaanse|franstalig\w*|engelstalig\w*)\b/i;
+// Letters die in het Nederlands niet voorkomen ("Pørni", "Danefæ")
+const FOREIGN_CHARS = /[øæåðþßñãõğışłřčě]/i;
+// Engelse woordjes in de titel ("Into the Wild: Colombia", "Alles Over The Simpsons"). Alleen samen met een buitenlands
+// onderwerp: Nederlandse programma's heten ook vaak Engels ("Top 2000: The Untold Stories", "The Passion")
+const EN_TITLE = /\b(the|and|with|into|from|you|your|like|ours|my)\b/i;
+// Buitenlands volgens de titel: ander land erachter (hoofdletters: "Everyone But Us" is geen "US"), letters die het Nederlands
+// niet heeft, of een buitenlandse oorspronkelijke titel tussen haakjes ("Danefæ (The Excavation)", "Families Like Ours (Familier
+// som vores)"). Niet: "(TV Series 1985-1986)", "(met Olav Mol en Jack Plooij)", "Máxima (Maxima)"
+const FOREIGN_PAREN = s => { const n = String(s || ''); const main = fold(n.replace(/\([^)]*\)/g, ' ')).replace(/[^a-z0-9]+/g, ''); return [...n.matchAll(/\(([^)]*[A-Za-zÀ-ÿ][^)]*)\)/g)].some(([, p]) => {
+  if (/^\s*(NL|BE|VL|TV ?Series\b.*|Mini-?series\b.*|\d.*)\s*$/i.test(p) || NL_TITLE.test(p) || /\b(met|en|van|op|voor)\b/i.test(p)) return false;
+  const f = fold(p).replace(/[^a-z0-9]+/g, ''); return !(f && (main.includes(f) || f.includes(main))); }); };
+// Buitenlandse versie van een Nederlands programma ("Boer Zoekt Vrouw USA")
+const VERSION_FOREIGN = n => FOREIGN_CHARS.test(n) || /\b(UK|USA|US)\b/.test(n) || /\b(british|australi\w*)\b/i.test(n);
+const titleForeignN = n => FOREIGN_CHARS.test(n) || /\b(UK|USA|US)\b/.test(n) || /\b(british|australi\w*)\b/i.test(n) || FOREIGN_PAREN(n);
 // Nederlandse titel (bij Videoland/NLZIET, of als JustWatch niet bereikbaar is); niet als er een buitenlandse versie of
 // Engelse oorspronkelijke titel bij staat ("De Verraders UK", "Zo Wordt Het Gemaakt (Inside the Factory)")
 const NOT_NL_TITLE = /\b(UK|USA|US|Australi\w*|Amerika\w*)\b|\([^)]*[a-z][^)]*\)/i;
 const NL_TITLE = /^(de|het|een) |\b(het|een|niet|naar|mijn|jouw|zonder|tussen|nooit|geen|onze|ons|wij|jij|ik|zijn|alles|weten|wat|waar|hoe|van de|en de|op de|in de|met de|voor de|uit de|aan de|bij de)\b/i;
+// JustWatch: Nederlands genoeg? Alleen Nederland/België als productieland, of een Nederlands klinkende oorspronkelijke titel.
+// Een kleine Nederlandse/Belgische coproductie ("Flow", "Kursk", "Elle", "Io capitano") telt niet.
+// Nederlands klinkende titel: ruim (Nederland coproduceert) of streng (met Engelstalige landen, of alleen België)
+const DUTCH_LOOK = /ij|oe|aa|uu|ee|oo|ui|sch|\b(de|het|een|van|op|bij|met|niet|naar|geen|wat|hoe|ik|wij|zij|mijn|onze|ons|uit|voor)\b/i;
+const DUTCH_LOOK_STRICT = /ij|oe|aa|uu|^(de|het|een) |\b(de|het|een|van|niet|naar|geen|mijn|onze|bij)\b/i;
+const FRENCH_LOOK = /\b(la|le|les|du|des|une|un|sans|comment|je|suis|et|est|au|aux|pas|el|los|las|del|il|di|della|y)\b|[èêàçùñ]/i;
+const EN_LANDS = ['US', 'GB', 'IE', 'AU', 'CA', 'NZ'];
+// Landen waarmee een Nederlandse film vaak samen gemaakt wordt zonder dat hij anderstalig wordt (Kapsalon Romy DE+NL, Bon Bini TH+NL)
+const NL_PARTNERS = ['NL', 'BE', 'LU', 'DE', 'FR', 'AN', 'CW', 'AW', 'SR', 'ID', 'TH', 'CU', 'IN', 'MT'];
+const nlStrongJ = j => {
+  if (!j.pc) return true; // oude lijst zonder productielanden
+  const pc = j.pc, nl = pc.includes('NL'), be = pc.includes('BE');
+  if (!nl && !be) return false;
+  const o = j.o || j.n, fr = FRENCH_LOOK.test(o);
+  if (pc.every(c => c === 'NL' || c === 'BE')) return nl || !fr;
+  if (nl && pc.length <= 3 && pc.every(c => NL_PARTNERS.includes(c)) && !fr) return true;
+  if (nl && NL_PLACE.test(o + ' ' + j.n)) return true; // "Modern Love Amsterdam"
+  return !fr && (nl && !pc.some(c => EN_LANDS.includes(c)) ? DUTCH_LOOK : DUTCH_LOOK_STRICT).test(o);
+};
 // JustWatch-titel ↔ eigen titel: zelfde naam (titel of originele titel) en, als allebei een jaartal hebben, hooguit 1 jaar
 // verschil. strict (Nederland): zonder jaartal alleen een duidelijke naam (2+ woorden), "Nina" of "Home" is te algemeen.
+// Series: de aanbieder zet vaak het jaar van het nieuwste seizoen ("Keuringsdienst van Waarde (2024)", JustWatch 2003):
+// een lange naam die maar één keer bij JustWatch staat mag dan een ander jaar hebben.
+// Geeft de JustWatch-titel terug (of null). ok = alleen JustWatch-titels die daaraan voldoen
 const jwKey = n => popKey(String(n || '').replace(/&/g, ' and ').replace(/[æÆ]/g, 'ae').replace(/[œŒ]/g, 'oe').replace(/ß/g, 'ss').replace(/[øØ]/g, 'o')).replace(/\ben\b/g, 'and');
 const itemYear = x => nameYear(x.n) || Number(String(x.y || '').slice(0, 4)) || 0;
-function jwMatcher(jw, t, strict) {
+function jwMatcher(jw, t, strict, ok) {
   const want = new Map();
   for (const j of jw) if (j.t === t) for (const n of new Set([j.n, j.o])) { const k = n && jwKey(n); if (!k) continue; const l = want.get(k); if (l) l.push(j); else want.set(k, [j]); }
   return x => {
-    const k = jwKey(x.n), l = want.get(k); if (!l) return false;
-    const y = itemYear(x);
-    return l.some(j => y && j.y ? Math.abs(y - j.y) <= 1 : !strict || (k.includes(' ') && k.length >= 8));
+    let k = jwKey(x.n), l = want.get(k);
+    // "Families Like Ours (Familier som vores)": ook zonder en met alleen wat tussen haakjes staat
+    if (!l && /\([^)]*[a-z][^)]*\)/i.test(x.n)) for (const alt of [x.n.replace(/\([^)]*[a-z][^)]*\)/gi, ' '), ...[...x.n.matchAll(/\(([^)]*[a-z][^)]*)\)/gi)].map(m => m[1])]) { const ka = jwKey(alt); if (ka && want.has(ka)) { k = ka; l = want.get(ka); break; } }
+    if (!l) return null;
+    const ys = [nameYear(x.n), Number(String(x.y || '').slice(0, 4)) || 0].filter(Boolean);
+    const longUnique = t === 'series' && l.length === 1 && k.includes(' ') && k.length >= 12;
+    return l.find(j => (!ok || ok(j)) && (ys.length && j.y ? ys.some(y => Math.abs(y - j.y) <= 1) || longUnique : !strict || (k.includes(' ') && k.length >= 8))) || null;
   };
 }
 // Landen in de keuzelijst (Zoeken): Nederland, België en westerse landen. Arabisch, Turks, Indiaas enz. niet apart
@@ -1517,16 +1633,17 @@ function jwMatcher(jw, t, strict) {
 const BROWSE_LANDS = ['NL', 'BE', 'EN', 'DE', 'FR', 'ES', 'IT', 'PT', 'PL', 'GR', 'DK', 'NO', 'SW', 'SE', 'SCAN', 'BR'];
 const browseLandOf = code => ['ALL', 'US', 'UK', 'GB', 'EN'].includes(code) ? 'EN' : code;
 const JW_LIST = `query L($f: TitleFilter, $a: String) { popularTitles(country: NL, first: 100, after: $a, sortBy: POPULAR, filter: $f) {
-  pageInfo { endCursor hasNextPage } edges { node { objectType content(country: NL, language: "nl") { title originalTitle originalReleaseYear genres { shortName } } } } } }`;
-// Diep zoeken (1 dag bewaard): Nederlandse producties helemaal, soorten de populairste ~3000-4000
+  pageInfo { endCursor hasNextPage } edges { node { objectType content(country: NL, language: "nl") { title originalTitle originalReleaseYear productionCountries genres { shortName } } } } } }`;
+// Diep zoeken (1 dag bewaard): Nederlandse producties helemaal, soorten de populairste ~3000-4000.
+// De complete Nederlandse lijst (zonder soort) onder een nieuwe naam: die moet de productielanden hebben
 function jwList(filter, pages = filter.productionCountries || filter.genres?.includes('doc') ? 40 : 30) {
-  return cached('jw:' + JSON.stringify(filter), async () => {
+  return cached('jw:' + JSON.stringify(filter) + (filter.productionCountries && !filter.genres ? '#pc' : ''), async () => {
     const out = []; let a = null;
     for (let i = 0; i < pages; i++) {
       const r = await fetch('https://apis.justwatch.com/graphql', { method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(15000), body: JSON.stringify({ query: JW_LIST, variables: { f: filter, a } }) });
       if (!r.ok) throw new Error('JustWatch ' + r.status);
       const p = (await r.json()).data?.popularTitles; if (!p) break;
-      for (const e of p.edges || []) { const c = e.node?.content || {}; out.push({ t: e.node.objectType === 'SHOW' ? 'series' : 'vod', n: c.title || '', o: c.originalTitle || '', y: c.originalReleaseYear || 0, g: (c.genres || []).map(x => x.shortName) }); }
+      for (const e of p.edges || []) { const c = e.node?.content || {}; out.push({ t: e.node.objectType === 'SHOW' ? 'series' : 'vod', n: c.title || '', o: c.originalTitle || '', y: c.originalReleaseYear || 0, g: (c.genres || []).map(x => x.shortName), pc: c.productionCountries || [] }); }
       if (!p.pageInfo?.hasNextPage) break;
       a = p.pageInfo.endCursor;
     }
@@ -1534,6 +1651,9 @@ function jwList(filter, pages = filter.productionCountries || filter.genres?.inc
     return out;
   }, true);
 }
+// Docu bij JustWatch met ook "drama": alleen als het verder geen speelfilm-soort heeft ("Het verhaal van Nederland",
+// "Misha and the Wolves"), of de beschrijving zegt dat het een documentaire is
+const DOC_DRM_OK = ['doc', 'drm', 'hst', 'war', 'spt', 'eur'];
 async function browse(land, genre) {
   land = String(land || 'NL').toUpperCase(); genre = String(genre || '');
   const out = { live: [], series: [], vod: [] };
@@ -1550,8 +1670,9 @@ async function browse(land, genre) {
   const jwOk = jw?.ok || {};
   // Buitenland: kids = tekenfilm én familie (JustWatch zet ook sitcoms bij familie)
   if (genre === 'kids' && jw) jw = jw.filter(x => (x.g.includes('fml') || (NL && x.g.includes('ani'))) && !x.g.some(g => ['cmy', 'rly', 'crm', 'hrr', 'trl'].includes(g)) || (x.g.includes('ani') && x.g.includes('fml')));
-  // Echte documentaires, geen speelfilm (JustWatch zet die soms ook bij docu). Buitenland strenger (daar veel reality)
-  const notDoc = NL ? ['drm', 'fnt', 'scf', 'act', 'hrr', 'cmy'] : ['rly', 'drm', 'cmy', 'rma', 'fnt', 'scf', 'act', 'hrr', 'trl'];
+  // Echte documentaires, geen speelfilm (JustWatch zet die soms ook bij docu). Buitenland strenger (daar veel reality).
+  // Nederland: drama mag (docudrama), dat wordt per titel bekeken (DOC_DRM_OK / beschrijving)
+  const notDoc = NL ? ['fnt', 'scf', 'act', 'hrr', 'cmy', 'trl'] : ['rly', 'drm', 'cmy', 'rma', 'fnt', 'scf', 'act', 'hrr', 'trl'];
   if (genre === 'docu' && jw) jw = jw.filter(x => !x.g.some(g => notDoc.includes(g)));
   for (const t of ['live', 'series', 'vod']) {
     const cats = (await categories(t).catch(() => [])).filter(c => browseLandOf(c.code) === land);
@@ -1559,7 +1680,7 @@ async function browse(land, genre) {
     const catFits = x => !!catRe && catRe.test((catById.get(x.c)?.name || '').toUpperCase());
     if (t === 'live') {
       // Zenders alleen bij Alles of als de categorie het zegt (Kids, Sport...); docu = documentaires, geen zenders
-      if (genre && (!catRe || genre === 'docu')) continue;
+      if (genre && (!catRe || genre === 'docu' || genre === 'drama')) continue;
       const all = await list('live').catch(() => []);
       const entries = all.filter(x => catById.has(x.c) && (!genre || catFits(x))).map(x => ({ x, cat: catById.get(x.c) }));
       out.live = mergeChannels(entries).map(m => ({ ...m.item, v: viewTrend('live:' + m.item.id) })).sort((a, b) => b.v - a.v).slice(0, 1500);
@@ -1578,24 +1699,77 @@ async function browse(land, genre) {
     let pick;
     const jwHere = jw && jwOk[t];
     if (NL) {
-      // Nederland: alleen wat écht Nederlands/Vlaams is. Volgens JustWatch (Nederlandse/Belgische productie, op naam + jaartal),
-      // of volgens de aanbieder: Nederlands gesproken (naam/categorie) of een beschrijving die het zegt ("Videoland Original",
-      // "Nederlandse", NPO...). Buitenlandse titels in Nederlandse categorieën (Netflix, Videoland...) dus niet.
+      // Nederland: alleen wat écht Nederlands/Vlaams is. Volgens JustWatch (Nederlandse/Belgische productie, op naam + jaartal,
+      // geen kleine coproductie), of volgens de aanbieder: Nederlands gesproken (naam/categorie) of een beschrijving die het zegt
+      // ("Videoland Original", "Nederlandse", NPO...). Buitenlandse titels in Nederlandse categorieën (Netflix, NPO...) dus niet.
       const catName = x => catById.get(x.c)?.name || '';
-      const nlProd = jwNL && jwNL.ok?.[t] ? jwMatcher(jwNL, t, true) : () => false;
-      const dutch = x => NL_SPOKEN.test(x.n) || (NL_SPOKEN_CAT.test(catName(x)) && !(NL_BROADCAST_CAT.test(catName(x)) && FOREIGN_TITLE.test(x.n)))
-        || (!!x.p && NL_PLOT.test(x.p)) || nlProd(x)
-        // Nederlandse titel bij Videoland/NLZIET (die vertalen buitenlandse titels niet, Netflix en Disney+ wel)
-        || (NL_TITLE.test(x.n) && !NOT_NL_TITLE.test(x.n) && /VIDEOLAND|NLZIET|NPO/.test(catName(x)));
-      // Soort volgens de aanbieder: categorie, genre bij de serie, of (docu) de beschrijving
-      const pg = PROV_GENRES[genre];
-      const fits = x => catFits(x) || (x.g ? !!pg && pg.test(x.g) : genre === 'docu' && DOCU_PLOT.test(x.p || ''));
       const isJw = jwHere ? jwMatcher(jw, t, true) : null;
-      if (isJw && jwg) pick = pool.filter(x => isJw(x) || (fits(x) && dutch(x)));
-      // Soort zonder JustWatch-soort (Kerst...): JustWatch (alle Nederlandse producties) zegt alleen of het Nederlands is
-      else if (isJw) pick = pool.filter(x => (!genre || fits(x)) && (isJw(x) || dutch(x)));
+      // Vervolg op een Nederlandse film telt ook als Engelstalige coproductie ("Flodder in Amerika!" bij "Flodder", "100% Coco New York")
+      const jwNLok = jwNL && jwNL.ok?.[t];
+      const strongKeys = new Set();
+      if (jwNLok) for (const j of jwNL) if (j.t === t && j.pc && nlStrongJ(j)) for (const n of [j.n, j.o]) { const k = n && jwKey(n); if (k && k.length >= 5) strongKeys.add(k); }
+      const sequelOf = j => j.pc?.includes('NL') && [j.n, j.o].some(n => { const w = jwKey(n).split(' '); for (let i = 1; i < w.length; i++) if (strongKeys.has(w.slice(0, i).join(' '))) return true; return false; });
+      const nlProd = jwNLok ? jwMatcher(jwNL, t, true, j => nlStrongJ(j) || sequelOf(j)) : isJw || (() => null);
+      // Elke Nederlandse/Belgische (co)productie, voor titels bij Videoland/NPO/VTM of NL gesproken ("Do Not Hesitate")
+const mainKey = n => popKey(String(n).replace(/\([^)]*[a-z][^)]*\)/gi, ' '));
+      const dutchCatKeys = new Set(pool.filter(x => DUTCH_CAT.test(catName(x))).map(x => mainKey(x.n)));
+      const nlAny = jwNLok ? jwMatcher(jwNL, t, true, j => !j.pc || j.pc.includes('NL') || (j.pc.includes('BE') && j.pc.every(c => ['BE', 'LU'].includes(c)) && !FRENCH_LOOK.test(j.o || j.n))) : () => null;
+      // Buitenlands volgens de titel: oorspronkelijke titel tussen haakjes, ander land, letters die het Nederlands niet heeft
+      const titleForeign = x => titleForeignN(x.n);
+      // Zwak bewijs (categorie, Nederlandse titel, plaatsnaam) telt niet bij een buitenlands onderwerp ("Deense serie") zonder
+      // Nederlandse titel, of samen met Engelse woordjes in de titel
+      const weakOk = x => {
+        if (titleForeign(x)) return false;
+        const fp = !!x.p && FOREIGN_PLOT.test(x.p) && !NL_PLOT.test(x.p);
+        return !(fp && (!NL_TITLE.test(x.n) || EN_TITLE.test(x.n)));
+      };
+      // JustWatch (Nederlandse/Belgische productie, geen kleine coproductie) is genoeg, ook met haakjes in de naam
+      const dutch = x => NL_SPOKEN.test(x.n) || /GESPROKEN/i.test(catName(x)) || (!!nlProd(x) && !VERSION_FOREIGN(x.n))
+        || (!titleForeign(x) && !!x.p && NL_PLOT.test(x.p))
+        // Nederlandse coproductie waarvan dezelfde titel ook bij Videoland/NPO/VTM staat ("De bezette stad (Occupied City)")
+        || (!VERSION_FOREIGN(x.n) && !!nlAny(x) && dutchCatKeys.has(mainKey(x.n)))
+        || (weakOk(x) && (NL_BROADCAST_CAT.test(catName(x))
+          // Nederlandse titel bij Videoland/NLZIET/NPO (die vertalen buitenlandse titels niet, Netflix en Disney+ wel);
+          // een Nederlandse plaats in de beschrijving bij die makers of bij een Nederlandse titel
+          || (DUTCH_CAT.test(catName(x)) && (NL_TITLE.test(x.n) || NL_IN_NAME.test(x.n) || !!nlAny(x)))
+          // Nederlandse plaats in de beschrijving: bij Videoland/NPO, een Nederlandse titel, of als de plaats niet in de
+          // (buitenlandse) titel staat ("Professor T.": Universiteit Antwerpen; niet "Amsterdam Narcos")
+          || (!!x.p && NL_PLACE.test(x.p) && (DUTCH_CAT.test(catName(x)) || NL_TITLE.test(x.n) || !NL_PLACE.test(x.n)))));
+      // Soort volgens de aanbieder: categorie, genre bij de serie, de naam of de beschrijving
+      const pg = PROV_GENRES[genre];
+      const notReality = x => !(x.p && REALITY_PLOT.test(x.p));
+      const fits = genre === 'docu' ? x => (catFits(x) || (!!x.g && pg.test(x.g)) || DOCU_NAME.test(x.n) || DOCU_PLOT.test(x.p || '')) && notReality(x)
+        : genre === 'kids' ? x => catFits(x) || (!!x.g && pg.test(x.g)) || KIDS_NAME.test(x.n) || (t === 'series' && NL_DUB.test(x.n))
+          || (!!x.p && KIDS_PLOT.test(x.p) && !DOCU_PLOT.test(x.p) && notReality(x))
+        : x => catFits(x) || (!!x.g && !!pg && pg.test(x.g));
+      // Docu volgens JustWatch: geen reality volgens de beschrijving, docudrama alleen als het echt docu is
+      const jwFits = genre !== 'docu' ? x => !!isJw(x) : x => {
+        const j = isJw(x); if (!j) return false;
+        if (j.g.includes('rly') && !notReality(x)) return false;
+        return !j.g.includes('drm') || j.g.every(g => DOC_DRM_OK.includes(g)) || DOCU_PLOT.test(x.p || '');
+      };
+      if (isJw && jwg) pick = pool.filter(x => (jwFits(x) || fits(x)) && dutch(x));
+      // Alles, of soort zonder JustWatch-soort (Kerst...): JustWatch (alle Nederlandse producties) zegt alleen of het Nederlands is
+      else if (isJw) pick = pool.filter(x => (!genre || fits(x)) && dutch(x));
       // JustWatch niet bereikbaar: op categorie, naam en beschrijving (en een Nederlandse titel)
-      else pick = pool.filter(x => (!genre || fits(x)) && (dutch(x) || (NL_TITLE.test(x.n) && !NOT_NL_TITLE.test(x.n))));
+      else pick = pool.filter(x => (!genre || fits(x)) && (dutch(x) || (NL_TITLE.test(x.n) && weakOk(x))));
+      // Docu: ook afleveringen/spin-offs van een Nederlandse docu die er al in staat ("Het verhaal van Nederland: ...",
+      // "Ewout in de verslavingskliniek" bij "Ewout: ...")
+      if (genre === 'docu' && t === 'series') {
+        const pre = n => popKey(String(n).split(/:| - | – /)[0]);
+        const bases = new Set(), franchise = new Set();
+        for (const x of pick) {
+          const p = pre(x.n), full = popKey(x.n);
+          if (/:| - | – /.test(x.n) && p.length >= 4) { bases.add(p); franchise.add(p); }
+          if (full.includes(' ')) bases.add(full);
+        }
+        const have = new Set(pick), fr = [...franchise];
+        const spin = x => { const p = pre(x.n), k = popKey(x.n); return (p !== k && bases.has(p)) || fr.some(b => k.startsWith(b + ' ')); };
+        // Geen shows/concerten van dezelfde artiest ("Jochem Myjer: ..."): niet in een concertcategorie en niet bij JustWatch als iets anders
+        const jwAny = jwNL && jwNL.ok?.[t] ? jwMatcher(jwNL, t, true) : () => null;
+        const notOther = x => { const j = jwAny(x); return !(j && !j.g.includes('doc')) && !CAT_GENRES.muziek.test(catName(x).toUpperCase()); };
+        pick = pick.concat(pool.filter(x => !have.has(x) && spin(x) && notReality(x) && notOther(x) && dutch(x)));
+      }
     } else if (genre) {
       // Ander land: JustWatch (wereldwijd populair van die soort) + categorieën die het zeggen
       const isJw = jwHere ? jwMatcher(jw, t, false) : () => false;
@@ -1604,10 +1778,11 @@ async function browse(land, genre) {
       const pg = PROV_GENRES[genre];
       if (pg && t === 'series') pick = pick.concat(pool.filter(x => (x.g ? pg.test(x.g) : genre === 'docu' && DOCU_PLOT.test(x.p || '')) && !isJw(x) && !catFits(x)));
     } else pick = pool;
-    // Zelfde titel in meerdere versies: één (de beste)
+    // Zelfde titel in meerdere versies: één (de beste). Series met een ander jaartal/landje erachter ook samen
     const nlSet = await nlCatSet(t), groups = new Map();
     for (const x of pick) { const k = titleKey(x.n); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(x); }
-    out[t] = byPop(t, [...groups.values()].map(v => bestVersion(v, nlSet))).slice(0, 3000);
+    looseMerge(groups, (into, from) => into.push(...from));
+    out[t] = byPop(t, [...groups.values()].map(v => bestVersion(nicerFirst(v), nlSet))).slice(0, 3000);
   }
   return out;
 }
@@ -1947,7 +2122,7 @@ async function route(url, init) {
   // (ook als hij al als achtergrondwerk in de rij stond, bijv. voor een jaartal of poster).
   if (p === '/api/vodinfo' || p === '/api/seriesinfo') {
     const vod = p === '/api/vodinfo', k = (vod ? 'vi:' : 'si:') + q.id;
-    const pr = cached(k, () => api({ action: vod ? 'get_vod_info' : 'get_series_info', [vod ? 'vod_id' : 'series_id']: q.id, _bg: q.pre ? true : q.soft ? false : 'now', _tag: k }), true, vod ? 7 * 864e5 : 864e5);
+    const pr = cached(k, () => api({ action: vod ? 'get_vod_info' : 'get_series_info', [vod ? 'vod_id' : 'series_id']: q.id, _bg: q.pre || q.soft ? true : 'now', _tag: k }), true, vod ? 7 * 864e5 : 864e5); // soft (banner) = achtergrondwerk
     if (!q.pre && !q.soft) { promoteApi(k); return vod ? pr : freshSeries(k, q.id, pr); }
     if (q.soft) { pr.catch(() => {}); return (await Promise.race([pr.catch(() => null), new Promise(r => setTimeout(() => r(null), 4000))])) || { pending: 1 }; }
     pr.catch(() => {});
@@ -2045,8 +2220,12 @@ window.TVBackend = {
     const a = urlAcc.get(url); releaseURL(url, 0);
     if (!a) return null;
     if (braked()) return 'brake';
+    // Je eigen weggevallen zender telt bij de aanbieder nog ~4 s mee: eerst even wachten, anders lijkt het account vol
+    if (!vod) await new Promise(r => setTimeout(r, 5000));
     const u = await accInfo(a, 0);
     if (!(u && (Number(u.active_cons) || 0) >= (Number(u.max_connections) || 1))) return null;
+    // Maar één account: er is geen ander account om naar uit te wijken (dan gewoon opnieuw verbinden)
+    if (accList().length < 2) return null;
     plog('kick'); markBusy(a);
     return (await pickURL(p, vod, a)) || (braked() ? 'brake' : 'full');
   },

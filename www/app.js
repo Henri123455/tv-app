@@ -1126,7 +1126,7 @@ async function renderBrowsePanel(box) {
   // Land + soort, resultaten net als bij zoeken: per groep de beste paar, de rest achter "Alles laten zien".
   // Eerst zenders, dan series, dan films; een groep zonder resultaat komt er niet bij.
   const st = { land: 'NL', genre: '', ...store.get('browse', {}) };
-  const GENRES = [['', 'Alles'], ['docu', 'Docu'], ['kids', 'Kids'], ['actie', 'Actie'], ['komedie', 'Komedie'], ['thriller', 'Thriller'], ['misdaad', 'Misdaad'],
+  const GENRES = [['', 'Alles'], ['docu', 'Docu'], ['kids', 'Kids'], ['actie', 'Actie'], ['komedie', 'Komedie'], ['thriller', 'Thriller'], ['drama', 'Drama'], ['misdaad', 'Misdaad'],
     ['horror', 'Horror'], ['romantiek', 'Romantiek'], ['oorlog', 'Oorlog'], ['anime', 'Anime'], ['sport', 'Sport'], ['muziek', 'Muziek'], ['kerst', 'Kerst']];
   box.innerHTML = `<div class="browse">
     <div class="browse-sect"><h4>Land</h4><div class="browse-chips" data-lands></div></div>
@@ -1302,7 +1302,7 @@ function closeTop() { if (layers.length) history.back(); }
 window.addEventListener('popstate', () => { const c = layers.pop(); c && c(); });
 
 // ================= Klikken =================
-let longPressFired = false;
+let longPressFired = false, lastLP = 0;
 document.addEventListener('click', e => {
   if (longPressFired) { longPressFired = false; e.preventDefault(); return; }
   if (e.target.closest('[data-sport]')) { openSportToday(); return; }
@@ -1330,10 +1330,14 @@ function openCard(card) {
 let lpTimer;
 document.addEventListener('touchstart', e => {
   const card = e.target.closest('.card[data-k]'); if (!card) return;
-  lpTimer = setTimeout(() => { longPressFired = true; navigator.vibrate?.(15); card.dataset.rm ? removeHist(card.dataset.rm) : toggleFav(card.dataset.k); }, 520);
+  lpTimer = setTimeout(() => {
+    if (Date.now() - lastLP < 1000) return; lastLP = Date.now();
+    // De kaart kan meteen weg zijn (geen klik meer): de vlag zelf weer laten vallen, anders verdwijnt je volgende tik
+    longPressFired = true; setTimeout(() => { longPressFired = false; }, 700);
+    navigator.vibrate?.(15); card.dataset.rm ? removeHist(card.dataset.rm) : toggleFav(card.dataset.k); }, 520);
 }, { passive: true });
 ['touchend', 'touchmove', 'touchcancel'].forEach(t => document.addEventListener(t, () => clearTimeout(lpTimer), { passive: true }));
-document.addEventListener('contextmenu', e => { const card = e.target.closest('.card[data-k]'); if (card) { e.preventDefault(); card.dataset.rm ? removeHist(card.dataset.rm) : toggleFav(card.dataset.k); } });
+document.addEventListener('contextmenu', e => { const card = e.target.closest('.card[data-k]'); if (card) { e.preventDefault(); if (Date.now() - lastLP < 1000) return; lastLP = Date.now(); card.dataset.rm ? removeHist(card.dataset.rm) : toggleFav(card.dataset.k); } });
 
 function openItem(it) {
   if (!it) return;

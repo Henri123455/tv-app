@@ -56,10 +56,11 @@ const weakInfo = (key, v) => /^vi:/.test(key) && (!v || !v.info || Array.isArray
 async function freshSeries(k, id, pr) {
   const old = await pr, e = cache.get(k);
   if (!old || !e || Date.now() - e.t < 3 * 3600e3 || braked()) return old;
-  const fresh = api({ action: 'get_series_info', series_id: id, _bg: 'now', _tag: k + ':vers' }).then(v => {
+  // Al een verse vraag onderweg (zelfde serie tegelijk geopend)? Die delen
+  const fresh = e.freshP || (e.freshP = api({ action: 'get_series_info', series_id: id, _bg: 'now', _tag: k + ':vers' }).then(v => {
     if (v && v.episodes) { cache.set(k, { t: Date.now(), p: Promise.resolve(v) }); idb.set((cfg ? cfg.username : '') + '|' + k, { t: Date.now(), v }); }
     return v;
-  });
+  }).finally(() => { e.freshP = null; }));
   const v = await Promise.race([fresh.catch(() => null), new Promise(r => setTimeout(() => r(null), 5000))]);
   return v && v.episodes ? v : old;
 }
@@ -117,7 +118,7 @@ async function api(params) {
       if (dead) { noteHealth(false); noteReject('geen antwoord'); }
       // Noodrem aan of duidelijk geweigerd: meteen stoppen, niet nog eens proberen (dat maakt een blokkade alleen erger).
       // Wat jij aantikt: geen antwoord = niet nog eens proberen (anders sta je een minuut naar een laadscherm te kijken)
-      if (attempt >= 1 || braked() || (e?.status && e.status < 500) || e?.status === 509 || e?.status === 512 || (params._bg === 'now' && dead)) throw e;
+      if (attempt >= 1 || braked() || (e?.status && e.status < 500) || e?.status === 509 || e?.status === 512 || params._bg === 'now') throw e;
       await new Promise(r => setTimeout(r, 3000));
     }
   }

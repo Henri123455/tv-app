@@ -1321,3 +1321,6 @@ input, textarea, [contenteditable], code { -webkit-user-select: text; user-selec
 .browse-rows > .browse-head:first-child { margin-top: 6px; }
 /* Verder kijken / Recent bekeken: hartje altijd zichtbaar (tik = opslaan), inhouden = weghalen */
 .card[data-rm] .fav-badge { opacity: 1; }
+
+/* Melding niet over de tabbalk heen (telefoon) */
+@media (hover:none) and (max-width: 820px) { .toast { bottom: calc(100px + env(safe-area-inset-bottom)); } }

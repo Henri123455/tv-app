@@ -333,7 +333,7 @@ async function route(url, init) {
   // (ook als hij al als achtergrondwerk in de rij stond, bijv. voor een jaartal of poster).
   if (p === '/api/vodinfo' || p === '/api/seriesinfo') {
     const vod = p === '/api/vodinfo', k = (vod ? 'vi:' : 'si:') + q.id;
-    const pr = cached(k, () => api({ action: vod ? 'get_vod_info' : 'get_series_info', [vod ? 'vod_id' : 'series_id']: q.id, _bg: q.pre ? true : q.soft ? false : 'now', _tag: k }), true, vod ? 7 * 864e5 : 864e5);
+    const pr = cached(k, () => api({ action: vod ? 'get_vod_info' : 'get_series_info', [vod ? 'vod_id' : 'series_id']: q.id, _bg: q.pre || q.soft ? true : 'now', _tag: k }), true, vod ? 7 * 864e5 : 864e5); // soft (banner) = achtergrondwerk
     if (!q.pre && !q.soft) { promoteApi(k); return vod ? pr : freshSeries(k, q.id, pr); }
     if (q.soft) { pr.catch(() => {}); return (await Promise.race([pr.catch(() => null), new Promise(r => setTimeout(() => r(null), 4000))])) || { pending: 1 }; }
     pr.catch(() => {});
@@ -431,8 +431,12 @@ window.TVBackend = {
     const a = urlAcc.get(url); releaseURL(url, 0);
     if (!a) return null;
     if (braked()) return 'brake';
+    // Je eigen weggevallen zender telt bij de aanbieder nog ~4 s mee: eerst even wachten, anders lijkt het account vol
+    if (!vod) await new Promise(r => setTimeout(r, 5000));
     const u = await accInfo(a, 0);
     if (!(u && (Number(u.active_cons) || 0) >= (Number(u.max_connections) || 1))) return null;
+    // Maar één account: er is geen ander account om naar uit te wijken (dan gewoon opnieuw verbinden)
+    if (accList().length < 2) return null;
     plog('kick'); markBusy(a);
     return (await pickURL(p, vod, a)) || (braked() ? 'brake' : 'full');
   },
