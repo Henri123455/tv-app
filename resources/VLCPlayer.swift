@@ -278,7 +278,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         guard !finished else { return }
         titleLabel.text = title
         showHint(title)
-        everPlayed = false; startChecked = false; subsApplied = false; lastBars = nil; audioChecked = false
+        everPlayed = false; startChecked = false; gesturesChecked = false; subsApplied = false; lastBars = nil; audioChecked = false
         resetCrop()
         spinner.startAnimating()
         let media = VLCMedia(url: newURL)
@@ -609,6 +609,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         tap.require(toFail: double)
         tap.delegate = self
         view.addGestureRecognizer(tap) // hele scherm, ook de zwarte randen naast het beeld
+        ownGestures = view.gestureRecognizers ?? []
 
         let media = VLCMedia(url: url)
         media.addOption(":network-caching=\(live ? Self.liveCaching : 2000)")
@@ -954,6 +955,25 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     }
     @objc private func doubleTapped() { setFill(!fill) }
 
+    // VLC hangt bij elk nieuw beeld (vooral bij live: elke zender, elke herverbinding) een eigen tik-herkenner aan het
+    // scherm. Die won van de onze, waardoor tikken de bediening niet meer liet zien. Alles wat niet van ons is: weg.
+    private var ownGestures: [UIGestureRecognizer] = []
+    private var gesturesChecked = false
+    private func stripForeignGestures() {
+        func strip(_ v: UIView) {
+            for g in v.gestureRecognizers ?? [] where !ownGestures.contains(where: { $0 === g }) {
+                Self.debugLog?("vreemde tik-herkenner weg: \(type(of: g)) op \(type(of: v))")
+                v.removeGestureRecognizer(g)
+            }
+            for s in v.subviews where s === videoView || s.isDescendant(of: videoView) { strip(s) }
+        }
+        strip(view)
+        for s in videoView.subviews { strip(s) }
+        videoView.gestureRecognizers?.forEach { videoView.removeGestureRecognizer($0) }
+    }
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        !ownGestures.contains(where: { $0 === other }) // nooit verliezen van een vreemde herkenner
+    }
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         var v = touch.view
         while let x = v, x !== view { if x is UIControl || x is AVRoutePickerView { return false }; v = x.superview }
@@ -1257,6 +1277,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     }
 
     func mediaPlayerStateChanged(_ aNotification: Notification) {
+        stripForeignGestures()
         switch player.state {
         case .buffering, .opening: if !player.isPlaying { spinner.startAnimating() }
         case .playing: spinner.stopAnimating(); everPlayed = true; fitVideo()
@@ -1411,6 +1432,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
             startChecked = true
             if start > 30 && rawSeconds < start - 10 { seek(to: start); return }
         }
+        if !gesturesChecked && rawSeconds > 0.5 { gesturesChecked = true; stripForeignGestures() }
         // Zwarte-balkenmetingen tellen vanaf het echte afspelen
         if !barChecksStarted && rawSeconds > 1 { startBarChecks() }
         everPlayed = true
