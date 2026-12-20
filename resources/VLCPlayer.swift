@@ -12,6 +12,7 @@ import MobileVLCKit
 public class VLCPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
     public let identifier = "VLCPlayerPlugin"
     public let jsName = "VLCPlayer"
+    override public func load() { SelfTest.startIfWanted { [weak self] in self?.bridge?.viewController } }
     public let pluginMethods: [CAPPluginMethod] = [
         CAPPluginMethod(name: "play", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setTabBar", returnType: CAPPluginReturnPromise),
@@ -278,7 +279,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         guard !finished else { return }
         titleLabel.text = title
         showHint(title)
-        everPlayed = false; startChecked = false; subsApplied = false; lastBars = nil; audioChecked = false
+        everPlayed = false; startChecked = false; gesturesChecked = false; subsApplied = false; lastBars = nil; audioChecked = false
         resetCrop()
         spinner.startAnimating()
         let media = VLCMedia(url: newURL)
@@ -609,6 +610,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         tap.require(toFail: double)
         tap.delegate = self
         view.addGestureRecognizer(tap) // hele scherm, ook de zwarte randen naast het beeld
+        ownGestures = view.gestureRecognizers ?? []
 
         let media = VLCMedia(url: url)
         media.addOption(":network-caching=\(live ? Self.liveCaching : 2000)")
@@ -954,6 +956,25 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     }
     @objc private func doubleTapped() { setFill(!fill) }
 
+    // VLC hangt bij elk nieuw beeld (vooral bij live: elke zender, elke herverbinding) een eigen tik-herkenner aan het
+    // scherm. Die won van de onze, waardoor tikken de bediening niet meer liet zien. Alles wat niet van ons is: weg.
+    private var ownGestures: [UIGestureRecognizer] = []
+    private var gesturesChecked = false
+    private func stripForeignGestures() {
+        func strip(_ v: UIView) {
+            for g in v.gestureRecognizers ?? [] where !ownGestures.contains(where: { $0 === g }) {
+                Self.debugLog?("vreemde tik-herkenner weg: \(type(of: g)) op \(type(of: v))")
+                v.removeGestureRecognizer(g)
+            }
+            for s in v.subviews where s === videoView || s.isDescendant(of: videoView) { strip(s) }
+        }
+        strip(view)
+        for s in videoView.subviews { strip(s) }
+        videoView.gestureRecognizers?.forEach { videoView.removeGestureRecognizer($0) }
+    }
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        !ownGestures.contains(where: { $0 === other }) // nooit verliezen van een vreemde herkenner
+    }
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         var v = touch.view
         while let x = v, x !== view { if x is UIControl || x is AVRoutePickerView { return false }; v = x.superview }
@@ -1257,6 +1278,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     }
 
     func mediaPlayerStateChanged(_ aNotification: Notification) {
+        stripForeignGestures()
         switch player.state {
         case .buffering, .opening: if !player.isPlaying { spinner.startAnimating() }
         case .playing: spinner.stopAnimating(); everPlayed = true; fitVideo()
@@ -1411,6 +1433,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
             startChecked = true
             if start > 30 && rawSeconds < start - 10 { seek(to: start); return }
         }
+        if !gesturesChecked && rawSeconds > 0.5 { gesturesChecked = true; stripForeignGestures() }
         // Zwarte-balkenmetingen tellen vanaf het echte afspelen
         if !barChecksStarted && rawSeconds > 1 { startBarChecks() }
         everPlayed = true
@@ -1511,3 +1534,87 @@ final class ScrubThumbs: NSObject, VLCMediaThumbnailerDelegate {
 
 // Tijden (in seconden) van recap, intro en begin aftiteling; post = er komt nog een scène na de aftiteling
 struct Segments { let recap: (Double, Double)?; let intro: (Double, Double)?; let credits: Double?; let post: Bool }
+
+// ================= ZELFTEST (alleen testversie, alleen met TV_SELFTEST=1 in de simulator) =================
+enum SelfTest {
+    static let base = "https://raw.githubusercontent.com/Henri123455/tv-app/speler-test/selftest/"
+    static var fails = 0
+    static func log(_ s: String) { print("SELFTEST " + s); fflush(stdout); step("LOG " + s) }
+    static func check(_ name: String, _ ok: Bool, _ detail: String = "") {
+        if !ok { fails += 1 }
+        log("CHECK \(ok ? "OK  " : "FAIL") \(name)\(detail.isEmpty ? "" : " - " + detail)")
+    }
+    static let dir = ProcessInfo.processInfo.environment["TV_DIR"] ?? NSTemporaryDirectory()
+    static func step(_ s: String) {
+        print("STEP:" + s); fflush(stdout)
+        let f = dir + "/steps.txt"
+        if let h = FileHandle(forWritingAtPath: f) { h.seekToEndOfFile(); h.write((s + "\n").data(using: .utf8)!); h.closeFile() } else { try? (s + "\n").write(toFile: f, atomically: false, encoding: .utf8) }
+    }
+    static func startIfWanted(from vcHost: @escaping () -> UIViewController?) {
+        guard ProcessInfo.processInfo.environment["TV_SELFTEST"] == "1" else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+            guard let host = vcHost() else { log("geen hoofdscherm"); step("DONE"); return }
+            VLCPlayerViewController.debugLog = { log("APP " + $0) }
+            let vc = VLCPlayerViewController(url: URL(string: base + "bar.mp4")!, title: "Balktest", start: 0, live: false)
+            vc.setExternal(["nl": URL(string: base + "bar.nl.srt")!])
+            VLCPlayerViewController.current = vc
+            vc.modalPresentationStyle = .fullScreen
+            host.present(vc, animated: true)
+            vc.selfTestRun()
+        }
+    }
+}
+
+extension VLCPlayerViewController {
+    private func after(_ t: Double, _ f: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + t, execute: f) }
+    private func state(_ s: String) {
+        SelfTest.log("\(s): gen=\(barGen) streak=\(streak) last=\(lastBars ?? []) changes=\(cropChanges) speelt=\(player.isPlaying) size=\(player.videoSize) tijd=\(String(format: "%.1f", rawSeconds)) cropped=\(cropped) crop=\(crop) geo=\(appliedGeometry ?? "-") fill=\(fill) view=\(videoView.frame) scherm=\(view.bounds) sub=\(player.currentVideoSubTitleIndex)")
+    }
+    private func snap(_ i: Int) {
+        let f = SelfTest.dir + "/shots/snap-\(i).png"
+        player.saveVideoSnapshot(at: f, withWidth: 320, andHeight: 0)
+        after(1.5) { [self] in
+            let img = UIImage(contentsOfFile: f)?.cgImage
+            let sz = img.map { "\($0.width)x\($0.height)" } ?? "nil"
+            let bars = img.flatMap { Self.blackBars(in: $0) } ?? []
+            SelfTest.log("snapshot \(i): bestaat=\(FileManager.default.fileExists(atPath: f)) img=\(sz) balken=\(bars)")
+        }
+    }
+    func selfTestRun() {
+        let T = SelfTest.self
+        // Filmpje: 0-30 s zwarte balken boven/onder (70 px van 540), daarna volledig beeld. Ondertitel elke 3 s.
+        after(4) { [self] in
+            state("start"); T.step("SHOT 01-start-met-balk")
+            T.check("opent met heel beeld (niet vullen)", !fill)
+            let hit = view.hitTest(CGPoint(x: view.bounds.midX, y: view.bounds.midY * 0.6), with: nil)
+            T.check("tik op beeld komt bij de speler (bediening)", hit != nil && !(hit!.isDescendant(of: videoView)), "\(type(of: hit as Any))")
+            if controls.alpha > 0.5 { toggleControls() } // eerst verbergen (bij het starten staat de bediening open)
+        }
+        after(4.6) { [self] in toggleControls() }
+        after(5.4) { [self] in T.check("bediening zichtbaar na tik", controls.alpha > 0.9, "alpha=\(controls.alpha)"); T.step("SHOT 01b-bediening") }
+        for (i, t) in [8.0, 14, 20].enumerated() { after(t) { [self] in state("meting \(i)"); snap(i) } }
+        after(22) { [self] in
+            state("na meten")
+            T.check("balk weggesneden", cropped && crop.top > 0.08, "crop=\(crop)")
+            T.check("ondertitel aan", player.currentVideoSubTitleIndex >= 0, "\(player.currentVideoSubTitleIndex)")
+            T.step("SHOT 02-balk-weg")
+            setFill(true)
+        }
+        after(25) { [self] in state("vol scherm"); T.step("SHOT 03-vol-scherm"); setFill(false) }
+        after(28) { [self] in state("terug"); T.step("SHOT 04-terug-passend") }
+        after(45) { [self] in state("film zonder balk 1"); T.step("SHOT 05-balk-voorbij-nog-oud") }
+        for t in [60.0, 70, 80, 90] { after(t) { [self] in state("wacht") } }
+        after(98) { [self] in
+            state("na balk weg")
+            T.check("balk weer weg: hele beeld terug", !cropped || crop.top < 0.02, "crop=\(crop)")
+            T.check("ondertitel nog aan", player.currentVideoSubTitleIndex >= 0)
+            T.step("SHOT 06-hele-beeld-terug")
+            setFill(true)
+        }
+        after(101) { [self] in state("vol scherm 2"); T.step("SHOT 07-vol-scherm-2"); setFill(false) }
+        after(104) { [self] in
+            state("einde"); T.step("SHOT 08-einde")
+            T.log("KLAAR: \(T.fails) fout(en)"); T.step("DONE")
+        }
+    }
+}
